@@ -80,6 +80,11 @@ For offline access to comprehensive game data, set the `EQ_GAME_PATH` environmen
 
 Without this, only online database tools are available.
 
+For EverQuest Legends validation, copy `.eql-local.example.json` to the ignored
+`.eql-local.json`, set the installation path, and run `npm run probe:eql`. The
+probe inventories the local files, checks the full spell-file shape, and compares
+selected raw records with MCP output. See [EverQuest Legends local validation](docs/eql-local-validation.md).
+
 ## Configuration
 
 Add to your Claude Desktop config (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS):

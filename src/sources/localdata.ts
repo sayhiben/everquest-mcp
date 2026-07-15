@@ -226,7 +226,8 @@ const TARGET_TYPES: Record<number, string> = {
   5: 'Single', 6: 'Self', 8: 'Targeted AE', 9: 'Animal', 10: 'Undead',
   13: 'Lifetap', 14: 'Pet', 15: 'Corpse', 36: 'Free Target',
   40: 'AE (PC v2)', 41: 'Group v2', 42: 'Directional AE', 44: 'Beam',
-  46: 'Target Ring AE',
+  46: 'Target Ring AE', 51: 'Single Friendly (or Self)',
+  52: "Single Friendly (or Target's Target)",
 };
 
 const RESIST_TYPES: Record<number, string> = {
@@ -253,7 +254,7 @@ const SPA_NAMES: Record<number, string> = {
   48: 'Poison Resist', 49: 'Disease Resist', 50: 'Magic Resist',
   51: 'Detect Undead', 52: 'Detect Summoned', 53: 'Detect Animals',
   54: 'Stoneskin', 55: 'Damage Absorb', 56: 'True North',
-  57: 'Levitate', 58: 'Spin Stun', 59: 'Infravision',
+  57: 'Levitate', 58: 'Spin Stun', 59: 'Damage Shield',
   60: 'Undead Spell Resist', 61: 'Summoned Spell Resist',
   62: 'Animal Spell Resist', 63: 'Absorb Magic Damage',
   64: 'Sense Traps', 65: 'Disarm Traps', 66: 'Divination',
@@ -264,7 +265,7 @@ const SPA_NAMES: Record<number, string> = {
   78: 'Shadowstep', 79: 'HP Limit',
   80: 'Resurrection', 81: 'Summon Player', 82: 'Teleport Zone',
   83: 'Throw Skill', 84: 'Restrict Spell School',
-  85: 'Spell Proc', 86: 'Illusion', 87: 'Damage Shield',
+  85: 'Spell Proc', 86: 'Illusion', 87: 'Magnification',
   88: 'Transfer Mana', 89: 'Add Reverse DS',
   90: 'Spell Casting Level', 91: 'Summon Corpse',
   92: 'Adjust Aggro', 93: 'Resist Adj', 94: 'Spin Target',
@@ -21258,7 +21259,7 @@ export async function getClassDefensiveProfile(className: string): Promise<strin
     'Poison Resist': [48],
     'Disease Resist': [49],
     'Magic Resist': [50],
-    'Damage Shield': [87, 89],               // Damage Shield, Reverse DS
+    'Damage Shield': [59, 89],               // Damage Shield, Reverse DS
     'Cure': [36, 77],                        // Dispel Magic, Dispel Detrimental
     'Fade/Aggro': [92, 68],                  // Adjust aggro, Feign Death
     'Root/Snare': [99, 3],                   // Root (self defensive use), Snare
@@ -21916,7 +21917,7 @@ export async function getClassOffensiveProfile(className: string): Promise<strin
     'Blind': { spas: [20], detrimental: true },
     'Silence': { spas: [96], detrimental: true },
     'Mana Drain': { spas: [15], detrimental: true },
-    'Damage Shield': { spas: [87], detrimental: false },
+    'Damage Shield': { spas: [59], detrimental: false },
     'Proc': { spas: [85], detrimental: false },
   };
 
@@ -23149,7 +23150,7 @@ export async function getSpellLevelMilestoneGuide(className: string): Promise<st
     { name: 'First Teleport', check: (s) => s.spaIds.has(82) || s.spaIds.has(100) || s.spaIds.has(43) },
     { name: 'First Summon Pet', check: (s) => s.spaIds.has(33) },
     { name: 'First Resurrection', check: (s) => s.spaIds.has(80) },
-    { name: 'First Damage Shield', check: (s) => s.spaIds.has(87) && s.beneficial },
+    { name: 'First Damage Shield', check: (s) => s.spaIds.has(59) && s.beneficial },
     { name: 'First Rune', check: (s) => s.spaIds.has(55) || s.spaIds.has(54) },
     { name: 'First Gate', check: (s) => s.spaIds.has(26) || s.spaIds.has(71) },
     { name: 'First Group Heal', check: (s) => s.spaIds.has(0) && s.beneficial && (s.base1Map.get(0) || 0) > 0 && [3, 41].includes(s.targetType) },
@@ -26895,7 +26896,7 @@ export async function getClassUtilitySpellComparison(): Promise<string> {
     'Identify': [30],
     'Mana Regen': [35],
     'HP Regen': [34],
-    'Damage Shield': [87],
+    'Damage Shield': [59],
     'Haste': [11],
   };
 
@@ -28545,9 +28546,9 @@ export async function getSpellDamageShieldProfile(className: string): Promise<st
   const classIndex = classId - 1;
   const classFullName = CLASS_IDS[classId];
 
-  // DS SPAs: 87=Damage Shield, 89=Reverse DS, 111=Reverse Damage Shield
+  // DS SPAs: 59=Damage Shield, 89=Reverse DS, 111=Reverse Damage Shield
   const DS_SPAS: Record<number, string> = {
-    87: 'Damage Shield', 89: 'Reverse DS', 111: 'Reverse Damage Shield',
+    59: 'Damage Shield', 89: 'Reverse DS', 111: 'Reverse Damage Shield',
   };
 
   const dsSpells: { name: string; level: number; dsType: string; value: number; duration: number; mana: number; targetType: string }[] = [];
@@ -33360,7 +33361,7 @@ export async function getClassDamageShieldProfile(className: string): Promise<st
   const classIndex = classId - 1;
 
   const DS_SPAS: Record<number, string> = {
-    87: 'Damage Shield',
+    59: 'Damage Shield',
     89: 'Reverse Damage Shield',
     111: 'Reverse DS Debuff',
     304: 'Spell Damage Shield',

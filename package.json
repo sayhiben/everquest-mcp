@@ -15,8 +15,11 @@
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
+    "start:eql": "node scripts/start-eql.mjs",
     "dev": "tsc && node dist/index.js",
     "test": "tsc && node dist/tests/tools.test.js",
+    "probe:eql": "npm run build --silent && node scripts/eql-probe.mjs",
+    "test:eql": "npm run build --silent && node scripts/eql-probe.mjs --strict",
     "prepublishOnly": "npm run build && npm test"
   },
   "keywords": [

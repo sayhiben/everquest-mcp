@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "notes": "Raw expectations come from the installed EQL client files. Output expectations cover locally demonstrated semantic mappings; expand this set with values verified in the running client.",
+  "spells": [
+    {
+      "name": "Inferno Shield",
+      "expectedRaw": {
+        "id": 479,
+        "fieldCount": 173,
+        "mana": 80,
+        "castTimeMs": 3500,
+        "recoveryTimeMs": 1500,
+        "recastTimeMs": 1500,
+        "durationFormula": 10,
+        "durationValue": 150,
+        "beneficial": 1,
+        "resistType": 2,
+        "targetType": 51,
+        "classes": { "MAG": 28 },
+        "effects": [
+          { "slot": 1, "spa": 59, "base": -6 },
+          { "slot": 2, "spa": 46, "base": 20 }
+        ]
+      },
+      "outputContains": [
+        "# Inferno Shield",
+        "Slot 1: Damage Shield -6",
+        "Slot 2: Fire Resist +20",
+        "**Mana:** 80",
+        "**Duration:** 15m",
+        "**Target:** Single Friendly (or Self)",
+        "Magician(28)"
+      ],
+      "outputExcludes": [
+        "Infravision -6",
+        "Target: Type 51"
+      ]
+    },
+    {
+      "name": "Glimpse",
+      "expectedRaw": {
+        "id": 51,
+        "fieldCount": 173,
+        "mana": 5,
+        "castTimeMs": 1500,
+        "recoveryTimeMs": 1500,
+        "recastTimeMs": 12000,
+        "durationFormula": 5,
+        "durationValue": 2,
+        "beneficial": 1,
+        "resistType": 0,
+        "targetType": 6,
+        "classes": { "RNG": 2, "WIZ": 2 },
+        "effects": [
+          { "slot": 1, "spa": 87, "base": 55 }
+        ]
+      },
+      "outputContains": [
+        "# Glimpse",
+        "Slot 1: Magnification 55",
+        "**Target:** Self",
+        "Ranger(2)",
+        "Wizard(2)"
+      ],
+      "outputExcludes": [
+        "Damage Shield 55"
+      ]
+    }
+  ]
+}
