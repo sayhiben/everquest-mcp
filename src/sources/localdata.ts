@@ -6,58 +6,40 @@ import { join } from 'path';
 import { existsSync } from 'fs';
 import { createHash } from 'crypto';
 import { SearchResult, SpellData, ZoneData, fuzzyMatch, normalizeQuery } from './base.js';
+import { getLocalDataContext, isLocalCapabilityEnabled } from './localdata-context.js';
+import { getSnapshotCompatibilityIssue, LOCAL_DATA_SNAPSHOT_VERSION } from './localdata-snapshots.js';
 
 // ============ CONFIGURATION ============
 
-const DEFAULT_EQ_PATH = '';
-const EQ_GAME_PATH = process.env.EQ_GAME_PATH || DEFAULT_EQ_PATH;
+const LOCAL_DATA_CONTEXT = getLocalDataContext();
+const CURRENT_PROFILE = LOCAL_DATA_CONTEXT.profile;
+const EQ_GAME_PATH = LOCAL_DATA_CONTEXT.gamePath;
+const MAX_GAME_LEVEL = CURRENT_PROFILE.rules.levelCap;
+const CLASS_ID_LIST = LOCAL_DATA_CONTEXT.classIds;
 if (!EQ_GAME_PATH) {
   console.error('[LocalData] EQ_GAME_PATH not set. Set the EQ_GAME_PATH environment variable to your EverQuest installation directory to enable local data tools.');
 }
 
 // ============ CLASS MAPPING ============
 
-const CLASS_IDS: Record<number, string> = {
-  1: 'Warrior', 2: 'Cleric', 3: 'Paladin', 4: 'Ranger',
-  5: 'Shadow Knight', 6: 'Druid', 7: 'Monk', 8: 'Bard',
-  9: 'Rogue', 10: 'Shaman', 11: 'Necromancer', 12: 'Wizard',
-  13: 'Magician', 14: 'Enchanter', 15: 'Beastlord', 16: 'Berserker',
-};
+const CLASS_IDS: Record<number, string> = CURRENT_PROFILE.rules.classes;
 
-const CLASS_SHORT: Record<number, string> = {
-  1: 'WAR', 2: 'CLR', 3: 'PAL', 4: 'RNG', 5: 'SHD', 6: 'DRU',
-  7: 'MNK', 8: 'BRD', 9: 'ROG', 10: 'SHM', 11: 'NEC', 12: 'WIZ',
-  13: 'MAG', 14: 'ENC', 15: 'BST', 16: 'BER',
-};
+const CLASS_SHORT: Record<number, string> = CURRENT_PROFILE.rules.classShortNames;
+
+function classIdsWithTag(tag: string): Set<number> {
+  return new Set(
+    Object.entries(CURRENT_PROFILE.rules.classTags)
+      .filter(([, tags]) => tags.includes(tag))
+      .map(([classId]) => Number(classId))
+  );
+}
 
 // ============ RACE MAPPING ============
 
-const RACE_IDS: Record<number, string> = {
-  1: 'Human', 2: 'Barbarian', 3: 'Erudite', 4: 'Wood Elf',
-  5: 'High Elf', 6: 'Dark Elf', 7: 'Half Elf', 8: 'Dwarf',
-  9: 'Troll', 10: 'Ogre', 11: 'Halfling', 12: 'Gnome',
-  128: 'Iksar', 130: 'Vah Shir', 330: 'Froglok', 522: 'Drakkin',
-};
+const RACE_IDS: Record<number, string> = CURRENT_PROFILE.rules.races;
 
 // Race-class availability (which classes each race can play)
-const RACE_CLASSES: Record<number, number[]> = {
-  1:   [1,2,3,4,5,6,7,8,9,11,12,13,14],       // Human
-  2:   [1,9,10,15,16],                          // Barbarian
-  3:   [2,3,5,11,12,13,14],                     // Erudite
-  4:   [1,4,6,8,9,15],                          // Wood Elf
-  5:   [2,3,12,13,14],                          // High Elf
-  6:   [1,2,5,9,11,12,13,14],                   // Dark Elf
-  7:   [1,3,4,6,8,9],                           // Half Elf
-  8:   [1,2,3,9,16],                            // Dwarf
-  9:   [1,5,10,15,16],                          // Troll
-  10:  [1,5,10,15,16],                          // Ogre
-  11:  [1,2,3,4,6,9],                           // Halfling
-  12:  [1,2,3,5,9,11,12,13,14],                 // Gnome
-  128: [1,5,7,10,11,15],                        // Iksar
-  130: [1,8,9,10,15,16],                        // Vah Shir
-  330: [1,2,3,5,9,11,12],                       // Froglok
-  522: [1,2,3,4,5,6,7,8,9,11,12,13,14],         // Drakkin
-};
+const RACE_CLASSES: Record<number, number[]> = CURRENT_PROFILE.rules.raceClasses;
 
 // Reverse lookup: name -> ID
 const CLASS_NAME_TO_ID: Record<string, number> = {};
@@ -72,410 +54,119 @@ const RACE_NAME_TO_ID: Record<string, number> = {};
 for (const [id, name] of Object.entries(RACE_IDS)) {
   RACE_NAME_TO_ID[name.toLowerCase()] = parseInt(id);
 }
-// Common aliases
-RACE_NAME_TO_ID['de'] = 6;
-RACE_NAME_TO_ID['he'] = 5;
-RACE_NAME_TO_ID['we'] = 4;
-RACE_NAME_TO_ID['hef'] = 7;
+for (const [alias, id] of Object.entries(CURRENT_PROFILE.rules.raceAliases)) {
+  RACE_NAME_TO_ID[alias.toLowerCase()] = id;
+}
 
 // Faction modifier IDs for playable races (from dbstr type 45)
-const PLAYABLE_RACE_MODIFIER_IDS = new Set([
-  51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, // Human through Gnome
-  178, // Iksar
-  180, // Vah Shir
-  661, // Froglok (Guktan)
-  1106, // Drakkin
-]);
+const PLAYABLE_RACE_MODIFIER_IDS = new Set(Object.values(CURRENT_PROFILE.rules.raceFactionModifierIds));
 
 // Map playable race names to faction modifier IDs
-const RACE_TO_FACTION_MODIFIER: Record<string, number> = {
-  'human': 51, 'barbarian': 52, 'erudite': 53, 'wood elf': 54,
-  'high elf': 55, 'dark elf': 56, 'half elf': 57, 'dwarf': 58,
-  'troll': 59, 'ogre': 60, 'halfling': 61, 'gnome': 62,
-  'iksar': 178, 'vah shir': 180, 'froglok': 661, 'drakkin': 1106,
-  // Short aliases
-  'de': 56, 'he': 55, 'we': 54, 'hef': 57,
-};
+const RACE_TO_FACTION_MODIFIER: Record<string, number> = CURRENT_PROFILE.rules.raceFactionModifierIds;
 
 // Map deity names to faction modifier IDs (from dbstr type 45)
-const DEITY_TO_FACTION_MODIFIER: Record<string, number> = {
-  'bertoxxulous': 201, 'brell serilis': 202, 'brell': 202,
-  'cazic-thule': 203, 'cazic thule': 203, 'cazic': 203,
-  'erollisi marr': 204, 'erollisi': 204,
-  'bristlebane': 205, 'fizzlethorp': 205,
-  'innoruuk': 206, 'karana': 207,
-  'mithaniel marr': 208, 'mithaniel': 208,
-  'prexus': 209, 'quellious': 210,
-  'rallos zek': 211, 'rallos': 211,
-  'rodcet nife': 212, 'rodcet': 212,
-  'solusek ro': 213, 'solusek': 213,
-  'the tribunal': 214, 'tribunal': 214,
-  'tunare': 215, 'veeshan': 216,
-  'agnostic': 396,
-};
+const DEITY_TO_FACTION_MODIFIER: Record<string, number> = CURRENT_PROFILE.rules.deityFactionModifierIds;
 
 const DEITY_MODIFIER_IDS = new Set(Object.values(DEITY_TO_FACTION_MODIFIER));
 
+// The client normally labels class modifier IDs. Identity values preserve Live
+// compatibility until those labels are discovered from dbstr_us.txt.
+const CLASS_TO_FACTION_MODIFIER: Record<number, number> = Object.fromEntries(
+  CLASS_ID_LIST.map(classId => [classId, classId])
+);
+
 // Race starting base stats: [STR, STA, AGI, DEX, WIS, INT, CHA]
-const RACE_BASE_STATS: Record<number, number[]> = {
-  1:   [75, 75, 75, 75, 75, 75, 75],       // Human
-  2:   [103, 95, 82, 70, 70, 60, 55],       // Barbarian
-  3:   [60, 70, 70, 70, 83, 107, 70],       // Erudite
-  4:   [65, 65, 95, 80, 80, 75, 75],        // Wood Elf
-  5:   [55, 65, 85, 70, 95, 92, 80],        // High Elf
-  6:   [60, 65, 90, 75, 83, 99, 60],        // Dark Elf
-  7:   [70, 70, 90, 85, 60, 75, 75],        // Half Elf
-  8:   [90, 90, 70, 90, 83, 60, 45],        // Dwarf
-  9:   [108, 109, 83, 75, 60, 52, 40],      // Troll
-  10:  [130, 127, 70, 70, 67, 60, 37],      // Ogre
-  11:  [70, 75, 95, 90, 80, 67, 50],        // Halfling
-  12:  [60, 70, 85, 85, 67, 98, 60],        // Gnome
-  128: [70, 70, 90, 85, 80, 75, 55],        // Iksar
-  130: [90, 75, 90, 70, 70, 65, 65],        // Vah Shir
-  330: [70, 80, 100, 100, 75, 75, 50],      // Froglok
-  522: [70, 80, 85, 75, 80, 85, 75],        // Drakkin
-};
+const RACE_BASE_STATS: Record<number, number[]> = CURRENT_PROFILE.rules.raceBaseStats;
 const STAT_NAMES = ['STR', 'STA', 'AGI', 'DEX', 'WIS', 'INT', 'CHA'];
 
 // Race -> starting city dbstr type 15 IDs
-const RACE_STARTING_CITY_IDS: Record<number, number[]> = {
-  1: [1, 382],      // Human: Qeynos, Freeport
-  2: [29],           // Barbarian: Halas
-  3: [23],           // Erudite: Erudin/Paineel
-  4: [54],           // Wood Elf: Kelethin
-  5: [61],           // High Elf: Felwithe
-  6: [40],           // Dark Elf: Neriak
-  7: [382, 3],       // Half Elf: Freeport, Surefall Glade
-  8: [60],           // Dwarf: Kaladim
-  9: [52],           // Troll: Grobb
-  10: [49],          // Ogre: Oggok
-  11: [19],          // Halfling: Rivervale
-  12: [55],          // Gnome: Ak'Anon
-  128: [82],         // Iksar: Cabilis
-  130: [155],        // Vah Shir: Shar Vahl
-  330: [50],         // Froglok: Gukta
-  522: [394],        // Drakkin: Crescent Reach
-};
+const RACE_STARTING_CITY_IDS: Record<number, number[]> = CURRENT_PROFILE.rules.raceStartingCityIds;
 
 // Deity data from eqstr_us.txt (IDs 3250-3266)
-const DEITY_IDS: Record<number, number> = {
-  3250: 0, 3251: 201, 3252: 202, 3253: 203, 3254: 206,
-  3255: 207, 3256: 204, 3257: 205, 3258: 208, 3259: 209,
-  3260: 210, 3261: 213, 3262: 211, 3263: 214, 3264: 215,
-  3265: 216, 3266: 212,
-};
+const DEITY_IDS: Record<number, number> = CURRENT_PROFILE.rules.deityStringIds;
 
 // Race-deity availability
-const RACE_DEITIES: Record<number, string[]> = {
-  1:   ['Agnostic', 'Bertoxxulous', 'Bristlebane', 'Cazic-Thule', 'Erollisi Marr', 'Innoruuk', 'Karana', 'Mithaniel Marr', 'Prexus', 'Quellious', 'Rallos Zek', 'Rodcet Nife', 'Solusek Ro', 'The Tribunal', 'Tunare'],
-  2:   ['Agnostic', 'Bristlebane', 'Rallos Zek', 'The Tribunal', 'Tunare'],
-  3:   ['Agnostic', 'Bristlebane', 'Cazic-Thule', 'Prexus', 'Quellious', 'Solusek Ro'],
-  4:   ['Agnostic', 'Bristlebane', 'Karana', 'Tunare'],
-  5:   ['Agnostic', 'Karana', 'Mithaniel Marr', 'Tunare'],
-  6:   ['Agnostic', 'Cazic-Thule', 'Innoruuk', 'Solusek Ro'],
-  7:   ['Agnostic', 'Bristlebane', 'Karana', 'Tunare'],
-  8:   ['Agnostic', 'Bertoxxulous', 'Brell Serilis', 'Bristlebane', 'Innoruuk', 'The Tribunal', 'Tunare'],
-  9:   ['Agnostic', 'Cazic-Thule', 'Innoruuk', 'Rallos Zek'],
-  10:  ['Agnostic', 'Cazic-Thule', 'Rallos Zek'],
-  11:  ['Agnostic', 'Brell Serilis', 'Bristlebane', 'Karana'],
-  12:  ['Agnostic', 'Bertoxxulous', 'Brell Serilis', 'Bristlebane', 'Solusek Ro'],
-  128: ['Cazic-Thule'],
-  130: ['Agnostic', 'The Tribunal'],
-  330: ['Mithaniel Marr'],
-  522: ['Agnostic', 'Bertoxxulous', 'Bristlebane', 'Cazic-Thule', 'Erollisi Marr', 'Innoruuk', 'Karana', 'Mithaniel Marr', 'Prexus', 'Quellious', 'Rallos Zek', 'Rodcet Nife', 'Solusek Ro', 'The Tribunal', 'Tunare', 'Veeshan'],
-};
+const RACE_DEITIES: Record<number, string[]> = CURRENT_PROFILE.rules.raceDeities;
 
 // ============ SPELL FIELD INDICES ============
 
 // spells_us.txt is caret-delimited with 150+ fields per spell line
-const SF = {
-  ID: 0,
-  NAME: 1,
-  TELEPORT_ZONE: 3,
-  RANGE: 4,
-  AE_RANGE: 5,
-  PUSH_BACK: 6,
-  PUSH_UP: 7,
-  CAST_TIME: 8,       // milliseconds
-  RECOVERY_TIME: 9,   // milliseconds
-  RECAST_TIME: 10,    // milliseconds
-  DURATION_FORMULA: 11,
-  DURATION_VALUE: 12,
-  AE_DURATION: 13,
-  MANA: 14,
-  BENEFICIAL: 28,      // 1=beneficial, 0=detrimental
-  RESIST_TYPE: 29,
-  TARGET_TYPE: 30,
-  // Class levels (fields 36-51): 255 = cannot use, else = minimum level
-  CLASS_LEVEL_START: 36,
-  CLASS_LEVEL_END: 51,
-  // Class order: WAR(36), CLR(37), PAL(38), RNG(39), SHD(40), DRU(41),
-  //              MNK(42), BRD(43), ROG(44), SHM(45), NEC(46), WIZ(47),
-  //              MAG(48), ENC(49), BST(50), BER(51)
-  RECOURSE: 81,     // Recourse spell ID (spell cast on caster when landing on target)
-  CATEGORY: 87,     // Spell category ID (maps to dbstr type 5)
-  SUBCATEGORY: 88,  // Spell subcategory ID (maps to dbstr type 5)
-  ENDURANCE: 96,    // Endurance cost (melee/hybrid combat abilities)
-  TIMER_ID: 97,     // Reuse timer group (0 = default spell gem, >0 = shared timer)
-};
+const SF = CURRENT_PROFILE.schema.spellFields;
 
 // ============ LOOKUP TABLES ============
 
-const TARGET_TYPES: Record<number, string> = {
-  1: 'Line of Sight', 2: 'AE (PC v1)', 3: 'Group v1', 4: 'PB AE',
-  5: 'Single', 6: 'Self', 8: 'Targeted AE', 9: 'Animal', 10: 'Undead',
-  13: 'Lifetap', 14: 'Pet', 15: 'Corpse', 36: 'Free Target',
-  40: 'AE (PC v2)', 41: 'Group v2', 42: 'Directional AE', 44: 'Beam',
-  46: 'Target Ring AE',
-};
+const TARGET_TYPES: Record<number, string> = CURRENT_PROFILE.schema.targetTypes;
 
-const RESIST_TYPES: Record<number, string> = {
-  0: 'Unresistable', 1: 'Magic', 2: 'Fire', 3: 'Cold',
-  4: 'Poison', 5: 'Disease', 6: 'Chromatic', 7: 'Prismatic',
-  8: 'Physical', 9: 'Corruption',
-};
+const RESIST_TYPES: Record<number, string> = CURRENT_PROFILE.schema.resistTypes;
 
 const SPA_NAMES: Record<number, string> = {
-  0: 'HP', 1: 'AC', 2: 'ATK', 3: 'Movement Speed',
-  4: 'STR', 5: 'DEX', 6: 'AGI', 7: 'STA', 8: 'INT', 9: 'WIS', 10: 'CHA',
-  11: 'Melee Haste', 12: 'Invisibility', 13: 'See Invisible',
-  14: 'Water Breathing', 15: 'Mana', 16: 'NPC Enchant Immunity',
-  17: 'Food/Water', 18: 'Pacify', 19: 'Faction',
-  20: 'Blind', 21: 'Stun', 22: 'Charm', 23: 'Fear', 24: 'Stamina/Endurance',
-  25: 'Bind Affinity', 26: 'Gate', 27: 'NPC Frenzy',
-  28: 'Ultravision', 29: 'Infravision', 30: 'Identify',
-  31: 'Snare', 32: 'Summon Item', 33: 'Summon Pet', 34: 'HP Regen',
-  35: 'Mana Regen', 36: 'Dispel Magic', 37: 'NPC Buff',
-  38: 'Shadow Step', 39: 'Berserk', 40: 'Lycanthropy',
-  41: 'Vampirism', 42: 'Fire Resist (Mirrored)', 43: 'Transport',
-  44: 'Antigate', 45: 'Summon BST Pet',
-  46: 'Fire Resist', 47: 'Cold Resist',
-  48: 'Poison Resist', 49: 'Disease Resist', 50: 'Magic Resist',
-  51: 'Detect Undead', 52: 'Detect Summoned', 53: 'Detect Animals',
-  54: 'Stoneskin', 55: 'Damage Absorb', 56: 'True North',
-  57: 'Levitate', 58: 'Spin Stun', 59: 'Infravision',
-  60: 'Undead Spell Resist', 61: 'Summoned Spell Resist',
-  62: 'Animal Spell Resist', 63: 'Absorb Magic Damage',
-  64: 'Sense Traps', 65: 'Disarm Traps', 66: 'Divination',
-  67: 'Destroy Undead', 68: 'Feign Death',
-  69: 'Max HP', 70: 'NPC Cannotmiss', 71: 'Gate',
-  72: 'Summon Skeleton Pet', 73: 'Bind Sight', 74: 'Mesmerize',
-  75: 'NPC Target', 76: 'Calm', 77: 'Dispel Detrimental',
-  78: 'Shadowstep', 79: 'HP Limit',
-  80: 'Resurrection', 81: 'Summon Player', 82: 'Teleport Zone',
-  83: 'Throw Skill', 84: 'Restrict Spell School',
-  85: 'Spell Proc', 86: 'Illusion', 87: 'Damage Shield',
-  88: 'Transfer Mana', 89: 'Add Reverse DS',
-  90: 'Spell Casting Level', 91: 'Summon Corpse',
-  92: 'Adjust Aggro', 93: 'Resist Adj', 94: 'Spin Target',
-  95: 'Amnesia', 96: 'Intoxication', 97: 'Spell Shield',
-  98: 'Reduce Target HP %', 99: 'Mental Stamina',
-  100: 'Teleport', 101: 'HP Change', 102: 'Stacking: Command',
-  103: 'Stacking: Overwrite', 104: 'Max HP Change',
-  105: 'Pet Shield', 106: 'Max Mana Change', 107: 'Endurance',
-  108: 'Endurance Regen', 109: 'Familiarize', 110: 'Add Stun Resist',
-  111: 'Reverse Damage Shield', 112: 'Screech', 113: 'Improved Spell Range',
-  114: 'Aggro', 115: 'Mana/HP Return', 116: 'Curse',
-  117: 'Make Vulnerable', 118: 'Timer Lockout',
-  119: 'Melee Proc', 120: 'Range Proc', 121: 'Illusion: Other',
-  122: 'Mass Group Buff', 123: 'Group Fear Immunity', 124: 'Rampage',
-  125: 'AE Taunt', 126: 'Flesh to Bone', 127: 'Spell Haste',
-  128: 'Spell Duration Increase', 129: 'Spell Duration Decrease',
-  130: 'Strikethrough', 131: 'Stun Resist',
-  132: 'Mitigate Melee Damage', 133: 'Mitigate Spell Damage',
-  134: 'Shielding', 135: 'Revenge Spell', 136: 'Skill Damage',
-  137: 'Endurance Regen', 138: 'Taunt', 139: 'Proc Rate Modifier',
-  140: 'Twincast Chance', 141: 'NPC Assist Radius',
-  142: 'Melee AE Range', 143: 'NPC Maxrange', 144: 'HP Regen Per Tick',
-  145: 'Cure Corruption', 146: 'Corruption Resist',
-  147: 'Slow', 148: 'Stacking Block', 149: 'Strip Buffs',
-  150: 'Song DoT', 151: 'Song DoT2', 152: 'Shielding Duration',
-  153: 'Shrink', 154: 'Gate Disabled',
-  158: 'Hate', 159: 'Weather Control', 160: 'Fragile',
-  161: 'Sacrifice', 162: 'Silence', 163: 'Max Mana',
-  164: 'Bard AE DoT', 165: 'Max Endurance',
-  167: 'Pet Haste', 168: 'Decrease Chance to Land',
-  169: 'Crit HoT', 170: 'Absorb Rune', 171: 'AC Soft Cap',
-  172: 'Corruption', 173: 'Primary Melee Double',
-  174: 'Skill Damage Mod', 175: 'Skill Damage Mod2',
-  176: 'Parry Chance', 177: 'Dodge Chance', 178: 'Riposte Chance',
-  179: 'Absorb Damage', 180: 'Pet Crit Melee', 181: 'Pet Crit Spell',
-  182: 'Pet Max HP', 183: 'Pet Avoidance', 184: 'Accuracy',
-  185: 'Headshot', 186: 'Pet Crit Melee2', 187: 'Slay Undead',
-  188: 'Increase Skill Damage', 189: 'Double Riposte',
-  190: 'AE Stun Resist', 191: 'Stun Resist',
-  192: 'Frontal Backstab Chance', 193: 'Chaotic Stab',
-  194: 'Shield Block Chance', 195: 'Shroud of Stealth',
-  196: 'Extended Pet Duration', 197: 'Pet Power Increase',
-  198: 'Backstab from Front', 199: 'Chaotic Stab',
-  200: 'Spell Crit Chance', 201: 'Shield Bash Stun',
-  202: 'Melee Crit Chance', 203: 'Spell Crit Damage',
-  204: 'Dodge Chance', 205: 'Mend Companion',
-  206: 'Doppelganger', 207: 'Archery Damage Mod',
-  208: 'Offhand Damage Mod', 209: 'Pet Melee Crit Damage',
-  210: 'Triple Backstab', 211: 'Combat Stability',
-  212: 'Add Singing Mod', 213: 'Song Mod Cap',
-  214: 'Increase Trap Count', 215: 'Change Padder',
-  216: 'Increase Archery', 217: 'Increase Singing',
-  218: 'DoT Damage', 219: 'Heal Amount', 220: 'Heal Amount2',
-  221: 'Nuke Damage', 222: 'All Avoidance',
-  225: 'Pet Discipline', 226: 'Limit: Detrimental',
-  227: 'Limit: Beneficial', 228: 'Limit: Spell Type',
-  229: 'Limit: Min Mana', 230: 'Limit: Spell Class',
-  231: 'Limit: Spell Subclass', 232: 'Limit: Combat Skills',
-  233: 'Limit: Non-Combat Skills',
-  250: 'Increase Damage', 251: 'Manaburn', 252: 'Endurance Burn',
-  253: 'Limit: Spell Group',
-  254: 'Placeholder',
-  255: 'Triple Attack', 256: 'Spell Proc',
-  258: 'Sympathetic Proc', 259: 'Raise Stats Cap',
-  260: 'Reduce Timer Special', 261: 'No Break AE Sneak',
-  262: 'Spell Slots', 263: 'Buff Slots', 264: 'Max Negative HP',
-  265: 'DeathSave', 266: 'HP Regen from Spells',
-  267: 'Mana Regen from Spells', 268: 'Endurance Regen from Spells',
-  269: 'Max HP Mod', 270: 'Max Mana Mod',
-  271: 'Max Endurance Mod', 272: 'AC vs Type',
-  273: 'Max HP', 274: 'Max Mana', 275: 'Max Endurance',
-  276: 'Pet Flurry', 277: 'Pet Crit', 278: 'Shield Specialist',
-  279: 'Accuracy Mod', 280: 'Headshot Damage', 281: 'Assassinate Damage',
-  282: 'Finishing Blow Damage',
-  286: 'Limit: Min Level', 287: 'Limit: Max Level',
-  288: 'Limit: Cast Time', 289: 'Improved Spell Effect',
-  290: 'Limit: Spell', 291: 'Limit: Min Duration', 292: 'Limit: Effect',
-  293: 'Limit: Combat Skills', 294: 'Limit: Target',
-  295: 'Limit: Mana Min', 296: 'Limit: Mana Max',
-  297: 'Skill Attack', 298: 'Skill Accuracy Mod',
-  299: 'Change Height', 300: 'Wakethe Dead', 301: 'Doppelganger',
-  302: 'Archery Damage', 303: 'Secondary Bash',
-  304: 'Spell Damage Shield', 305: 'Reduce Weight', 306: 'Alchemist Mastery',
-  307: 'Block Behind', 308: 'Double Melee Round',
-  309: 'Limit: Mana Max', 310: 'Limit: Mana Min',
-  311: 'Limit: Max Level', 312: 'Limit: Resist Min',
-  313: 'Limit: Resist Max', 314: 'Cast if Cursed',
-  315: 'Cast if Cured', 316: 'Summon All Corpses',
-  317: 'Block DS', 318: 'Overheal', 319: 'Focus Pet',
-  320: 'AE Melee', 321: 'Frenzied Devastation',
-  322: 'Pet HP %', 323: 'Change Target', 324: 'AE Rampage',
-  325: 'AE Flurry', 326: 'Pet Flurry',
-  327: 'DS Mitigation', 328: 'Melee Damage Amt',
-  329: 'Auto Attack', 330: 'Wake the Dead',
-  331: 'Doppelganger', 332: 'Increase Range DS',
-  333: 'Fake Death', 334: 'Improved Rune',
-  335: 'Max HP Increase', 336: 'Max Mana Increase',
-  337: 'Stun Resist', 338: 'Strikethrough2',
-  339: 'Trigger Spell', 340: 'Trigger Spell (Proc)',
-  341: 'Crit DoT Damage', 342: 'Crit Heal', 343: 'Crit HoT',
-  344: 'Crit Mend', 345: 'Dual Wield', 346: 'Double Attack',
-  347: 'Lifetap from Weapon', 348: 'Instrument Mod',
-  349: 'Resist All', 350: 'Cast on Fade',
-  351: 'Base Damage Adj', 352: 'Limit: HP Min',
-  353: 'HP Change per Tick', 354: 'Skill Specialization',
-  355: 'Incoming Damage Mod', 356: 'Worn Regen',
-  357: 'Ban Trade', 358: 'Song Range', 359: 'Reduce Skill Timer',
-  360: 'Song AOE', 361: 'Reduce Combat Skill Timer',
-  362: 'Limit: Resist', 363: 'Limit: No Focus',
-  364: 'Cast if Twincast', 365: 'AE Hate',
-  366: 'Spell Hate', 367: 'Worn Endurance Regen',
-  368: 'Limit: Min Cast Time', 369: 'Limit: No Detrimental',
-  370: 'Worn Purity', 371: 'Bodily Inhibition',
-  372: 'Crit Melee Damage', 373: 'Crit Spell Damage',
-  374: 'Critical Heal Chance', 375: 'Critical Heal Amount',
-  376: 'Crit HoT Chance', 377: 'Crit HoT Amount',
-  378: 'Melee Crit Guard', 379: 'Spell Crit Guard',
-  380: 'Melee Flurry', 381: 'Spell PB AE',
-  382: 'Trigger on Crit', 383: 'Crit Melee2',
-  384: 'Crit Spell2', 385: 'Flurry Chance',
-  386: 'Pet Flurry Chance', 387: 'Limit: Beneficial',
-  388: 'Improved Binding', 389: 'Feign Death Chance',
-  390: 'Limit: Detrimental', 391: 'Limit: Spell',
-  392: 'Limit: Target Type',
-  399: 'Worn HP Regen Cap', 400: 'Worn Mana Regen Cap',
-  401: 'Limit: Pet', 402: 'Skill Min Damage Mod',
-  403: 'Heal Rate', 404: 'Mana Drain',
-  405: 'Endurance Drain', 406: 'Limit: Class',
-  407: 'Limit: Race', 408: 'Base Damage',
-  409: 'Limit: Skill', 410: 'Limit: Item Class',
-  411: 'AC2', 412: 'Mana2', 413: 'Spell Damage',
-  414: 'Increase Healing', 415: 'Reverse DS Guard',
-  416: 'DoT Guard', 417: 'Melee Threshold Guard',
-  418: 'Spell Threshold Guard', 419: 'Trigger Spell on Kill',
-  420: 'Trigger Spell on Death', 421: 'Potion Belt Slots',
-  422: 'Bandolier Slots', 423: 'Triple Attack Chance',
-  424: 'Worn Attack Cap', 425: 'Group Shielding',
-  426: 'Trade Skill Mastery', 427: 'Reduce AA Timer',
-  428: 'No Fizzle', 429: 'Add Procs',
-  430: '2H Bash', 431: 'Reduce Falling Damage',
-  432: 'Cast on Fly', 433: 'Add Extended Target Slots',
-  434: 'Skill Base Damage Mod', 435: 'Limit: Skill',
-  436: 'Limit: Item Type', 437: 'Spell Damage Resist',
-  438: 'Shadow Knight Fear', 439: 'Fade',
-  440: 'Stun Resist', 441: 'Strikethrough3',
-  442: 'Skill Min Damage2', 443: 'Limit: HP %',
-  444: 'Limit: Mana %', 445: 'Limit: Endurance %',
-  446: 'Limit: Class2', 447: 'Limit: Race2',
-  448: 'Limit: Caster Class', 449: 'Limit: Same Caster',
-  450: 'Extend Tradeskill Cap', 451: 'Pushback',
-  452: 'Luck Chance', 453: 'Luck Amount',
-  454: 'Endurance Absorb', 455: 'Limit: SpellGroup',
-  456: 'Doom on Fade', 457: 'No Remove',
-  458: 'Spell Proc Guard', 459: 'Melee Proc Guard',
-  460: 'Pet Power', 461: 'HP Absorb % Max',
-  462: 'HP Absorb Total', 463: 'Melee Threshold',
-  464: 'Spell Threshold', 465: 'Triple Backstab',
-  466: 'Combat Agility', 467: 'Combat Stability',
-  468: 'Worn Attack', 469: 'Mana Absorb',
-  470: 'Endurance Absorb', 471: 'DoT Crit Chance',
-  472: 'Heal Crit Chance', 473: 'Mend Crit Chance',
-  474: 'Dual Wield Chance', 475: 'Double Attack Chance',
-  476: 'Limit: Min Level', 477: 'Limit: Max Level',
-  478: 'Limit: Min Cast Time', 479: 'Limit: Max Cast Time',
-  480: 'Limit: Min Mana', 481: 'Limit: Max Mana',
-  482: 'Limit: Spell Type', 483: 'Limit: Cast Time Max',
-  484: 'Limit: Cast Time Min', 485: 'Improved Taunt',
-  486: 'Add Melee Proc', 487: 'Add Range Proc',
-  488: 'Illusion: Other', 489: 'Mass Group Buff',
-  490: 'Group Stun Resist', 491: 'Rampage2',
-  492: 'AE Taunt2', 493: 'Flesh to Bone2',
-  494: 'HP/Tick', 495: 'Mana/Tick', 496: 'Endurance/Tick',
-  497: 'Hate Mod', 498: 'Chance Best in Spell Group',
-  499: 'Trigger Best in Spell Group',
-  500: 'AC Limit', 501: 'Mana Limit', 502: 'HP Limit',
-  503: 'Endurance Limit', 504: 'Add Hate %',
-  505: 'Spell Damage Shield Amt', 506: 'Manaburn2',
-  507: 'Overshadow', 508: 'Doom Dispeller',
-  509: 'Doom Melee', 510: 'Doom Spell',
-  511: 'Add Body Type', 512: 'Faction Mod',
-  513: 'Corruption Resist', 514: 'Corruption Damage',
-  515: 'Melee Delay', 516: 'Foraging',
-  517: 'Doom Entity', 518: 'Limit: Combat Skills',
-  519: 'Sanctuary', 520: 'DoT Damage Mod',
-  521: 'Nuke Damage Mod',
+  ...Object.fromEntries(
+    Object.entries(CURRENT_PROFILE.schema.spaOverrides)
+      .filter(([, definition]) => definition.name.length > 0)
+      .map(([id, definition]) => [id, definition.name])
+  ),
 };
 
+function spaHasSemantic(spa: number, tag: string): boolean {
+  return CURRENT_PROFILE.schema.spaOverrides[spa]?.semanticTags?.includes(tag) ?? false;
+}
+
+function spaIdsWithSemantic(tag: string): Set<number> {
+  return new Set(
+    Object.entries(CURRENT_PROFILE.schema.spaOverrides)
+      .filter(([, definition]) => definition.semanticTags?.includes(tag))
+      .map(([spa]) => Number(spa))
+  );
+}
+
 const SKILL_NAMES: Record<number, string> = {
-  0: '1H Blunt', 1: '1H Slashing', 2: '2H Blunt', 3: '2H Slashing',
-  4: 'Abjuration', 5: 'Alteration', 6: 'Apply Poison', 7: 'Archery',
-  8: 'Backstab', 9: 'Bind Wound', 10: 'Bash', 11: 'Block',
-  12: 'Brass Instruments', 13: 'Channeling', 14: 'Conjuration', 15: 'Defense',
-  16: 'Disarm', 17: 'Disarm Traps', 18: 'Divination', 19: 'Dodge',
-  20: 'Double Attack', 21: 'Dragon Punch', 22: 'Dual Wield', 23: 'Eagle Strike',
-  24: 'Evocation', 25: 'Feign Death', 26: 'Flying Kick', 27: 'Forage',
-  28: 'Hand to Hand', 29: 'Hide', 30: 'Kick', 31: 'Meditate',
-  32: 'Mend', 33: 'Offense', 34: 'Parry', 35: 'Pick Lock',
-  36: '1H Piercing', 37: 'Riposte', 38: 'Round Kick', 39: 'Safe Fall',
-  40: 'Sense Heading', 41: 'Singing', 42: 'Sneak',
-  43: 'Specialize Abjuration', 44: 'Specialize Alteration',
-  45: 'Specialize Conjuration', 46: 'Specialize Divination',
-  47: 'Specialize Evocation', 48: 'Pick Pockets', 49: 'Stringed Instruments',
-  50: 'Swimming', 51: 'Throwing', 52: 'Tiger Claw', 53: 'Tracking',
-  54: 'Wind Instruments', 55: 'Fishing', 56: 'Make Poison', 57: 'Tinkering',
-  58: 'Research', 59: 'Alchemy', 60: 'Baking', 61: 'Tailoring',
-  62: 'Sense Traps', 63: 'Blacksmithing', 64: 'Fletching', 65: 'Brewing',
-  66: 'Alcohol Tolerance', 67: 'Begging', 68: 'Jewelry Making',
-  69: 'Pottery', 70: 'Percussion Instruments', 71: 'Intimidation',
-  72: 'Berserking', 73: 'Taunt', 74: 'Frenzy',
-  75: 'Remove Traps', 76: 'Triple Attack', 77: '2H Piercing',
+  ...CURRENT_PROFILE.schema.skillNameOverrides,
 };
+
+function isUsableSpellLevel(value: number): boolean {
+  return Number.isFinite(value) &&
+    value > 0 &&
+    value <= MAX_GAME_LEVEL &&
+    !LOCAL_DATA_CONTEXT.unusableSpellLevels.has(value);
+}
+
+function classColumnForId(classId: number | undefined): number | undefined {
+  if (classId === undefined) return undefined;
+  const position = CLASS_ID_LIST.indexOf(classId);
+  return position < 0 ? undefined : SF.CLASS_LEVEL_START + position;
+}
+
+function getSpellClassLevel(fields: string[], classId: number | undefined): number {
+  const column = classColumnForId(classId);
+  if (column === undefined) return 0;
+  const level = parseInt(fields[column]);
+  return isUsableSpellLevel(level) ? level : 0;
+}
+
+function configuredMilestones(values: number[]): number[] {
+  const filtered = values.filter(value => value <= MAX_GAME_LEVEL);
+  if (!filtered.includes(MAX_GAME_LEVEL)) filtered.push(MAX_GAME_LEVEL);
+  return [...new Set(filtered)].sort((a, b) => a - b);
+}
+
+function configuredBrackets(ranges: Array<[number, number]>): Array<[number, number]> {
+  return ranges
+    .filter(([minimum]) => minimum <= MAX_GAME_LEVEL)
+    .map(([minimum, maximum]) => [minimum, Math.min(maximum, MAX_GAME_LEVEL)]);
+}
+
+const TEN_LEVEL_BRACKETS = configuredBrackets([
+  [1, 10], [11, 20], [21, 30], [31, 40], [41, 50], [51, 60], [61, 70],
+  [71, 80], [81, 90], [91, 100], [101, 110], [111, 120], [121, Number.MAX_SAFE_INTEGER],
+]);
+const TEN_LEVEL_BRACKET_LABELS = TEN_LEVEL_BRACKETS.map(([minimum, maximum]) => `${minimum}-${maximum}`);
+const PROFILE_REFERENCE_LEVEL = Math.min(100, MAX_GAME_LEVEL);
+const PROFILE_ENDGAME_LEVEL = Math.max(1, Math.ceil(MAX_GAME_LEVEL * 0.8));
+
+function levelBracketLabel(level: number, brackets: Array<[number, number]> = TEN_LEVEL_BRACKETS): string {
+  const match = brackets.find(([minimum, maximum]) => level >= minimum && level <= maximum);
+  return match ? `${match[0]}-${match[1]}` : `Outside 1-${MAX_GAME_LEVEL}`;
+}
 
 // ============ INTERNAL DATA TYPES ============
 
@@ -779,9 +470,15 @@ function gamePath(...parts: string[]): string {
 
 export function isGameDataAvailable(): boolean {
   if (dataAvailable !== null) return dataAvailable;
-  dataAvailable = existsSync(gamePath('spells_us.txt'));
+  dataAvailable = LOCAL_DATA_CONTEXT.diagnostics.status === 'valid' && existsSync(gamePath('spells_us.txt'));
   if (dataAvailable) {
-    console.error(`[LocalData] EQ game files found at: ${EQ_GAME_PATH}`);
+    console.error(`[LocalData] EQ game files found at: ${EQ_GAME_PATH} (${CURRENT_PROFILE.id})`);
+  } else if (LOCAL_DATA_CONTEXT.diagnostics.status === 'invalid') {
+    const errors = LOCAL_DATA_CONTEXT.diagnostics.checks
+      .filter(check => check.severity === 'error' && !check.passed)
+      .map(check => check.detail)
+      .join('; ');
+    console.error(`[LocalData] EQ game files rejected by profile ${CURRENT_PROFILE.id}: ${errors}`);
   } else {
     console.error(`[LocalData] EQ game files NOT found at: ${EQ_GAME_PATH}`);
   }
@@ -789,7 +486,22 @@ export function isGameDataAvailable(): boolean {
 }
 
 async function readGameFile(path: string): Promise<string> {
+  const normalized = path.replace(/\\/g, '/').toLowerCase();
+  const capability = normalized.includes('/ovr') || normalized.startsWith('ovr')
+    ? 'overseer'
+    : normalized.includes('merc')
+      ? 'mercenaries'
+      : normalized.includes('playercustomization')
+        ? 'drakkin'
+        : undefined;
+  if (capability && !isLocalCapabilityEnabled(capability)) {
+    throw new Error(`${CURRENT_PROFILE.displayName} does not support ${capability} client data`);
+  }
   return readFile(gamePath(path), 'utf-8');
+}
+
+function isGamePathAvailable(): boolean {
+  return Boolean(EQ_GAME_PATH && existsSync(EQ_GAME_PATH));
 }
 
 // ============ SPELL PARSER ============
@@ -813,7 +525,7 @@ async function loadSpells(): Promise<void> {
   for (const line of lines) {
     if (!line.trim()) continue;
     const fields = line.split('^');
-    if (fields.length < 52) continue;
+    if (fields.length < CURRENT_PROFILE.validation.minimumSpellFields) continue;
 
     const id = parseInt(fields[SF.ID]);
     const name = fields[SF.NAME];
@@ -828,6 +540,7 @@ async function loadSpells(): Promise<void> {
     spellNameIndex.set(lowerName, existing);
   }
 
+  LOCAL_DATA_CONTEXT.caches.set('spells', spells);
   console.error(`[LocalData] Loaded ${spells.size} spells`);
 }
 
@@ -929,111 +642,44 @@ function parseSpellEffects(fields: string[]): string[] {
 
           const spaName = SPA_NAMES[spa] || `SPA ${spa}`;
           let desc = `Slot ${slotNum}: ${spaName}`;
+          const definition = CURRENT_PROFILE.schema.spaOverrides[spa];
+          const valueKind = definition?.valueKind ?? 'raw';
 
-          // HP effects (heal, nuke, limit)
-          if (spa === 0 || spa === 79 || spa === 101 || spa === 502) {
-            desc += formatEffectValue(base1);
-            if (max > 0) desc += ` (max: ${max})`;
-          }
-          // Percentage-based effects
-          else if (spa === 3 || spa === 31 || spa === 11 || spa === 130 ||
-                   spa === 140 || spa === 173 || spa === 200 || spa === 202 ||
-                   spa === 203 || spa === 218 || spa === 219 || spa === 220 ||
-                   spa === 221 || spa === 250 || spa === 255 || spa === 345 ||
-                   spa === 346 || spa === 372 || spa === 373 || spa === 374 ||
-                   spa === 375 || spa === 376 || spa === 377 || spa === 380 ||
-                   spa === 385 || spa === 386 || spa === 403 || spa === 423 ||
-                   spa === 452 || spa === 471 || spa === 472 || spa === 474 ||
-                   spa === 475 || spa === 520 || spa === 521) {
-            desc += ` ${base1}%`;
-            if (max > 0) desc += ` (max: ${max})`;
-          }
-          // Stat effects (STR, DEX, AGI, STA, INT, WIS, CHA, AC, ATK)
-          else if ((spa >= 4 && spa <= 10) || spa === 1 || spa === 2) {
-            desc += formatEffectValue(base1);
-          }
-          // Resist effects (fire, cold, poison, disease, magic, corruption)
-          else if ((spa >= 46 && spa <= 50) || spa === 146 || spa === 349) {
-            desc += formatEffectValue(base1);
-          }
-          // Regen/tick effects
-          else if (spa === 34 || spa === 35 || spa === 108 || spa === 137 ||
-                   spa === 144 || spa === 353 || spa === 494 || spa === 495 ||
-                   spa === 496) {
-            desc += ` ${base1}/tick`;
-          }
-          // Max stat effects
-          else if (spa === 69 || spa === 106 || spa === 163 || spa === 165 ||
-                   spa === 269 || spa === 270 || spa === 271 || spa === 273 ||
-                   spa === 274 || spa === 275 || spa === 335 || spa === 336) {
-            desc += formatEffectValue(base1);
-          }
-          // Duration-based effects
-          else if (spa === 127 || spa === 128 || spa === 129) {
-            desc += ` ${base1}%`;
-          }
-          // Illusion
-          else if (spa === 86) {
-            desc += `: ${base1}`;
-          }
-          // Damage shield
-          else if (spa === 87 || spa === 111) {
-            desc += ` ${base1}`;
-          }
-          // Summon item
-          else if (spa === 32) {
-            desc += ` (item ID: ${base1})`;
-          }
-          // Spell trigger/proc
-          else if (spa === 85 || spa === 289 || spa === 339 || spa === 340 ||
-                   spa === 350 || spa === 419 || spa === 420) {
-            const refSpell = spells?.get(base1);
-            desc += refSpell ? ` → ${refSpell.name} [${base1}]` : ` (spell ID: ${base1})`;
-            if (base2 > 0) desc += ` (${base2}% chance)`;
-          }
-          // Melee/range procs
-          else if (spa === 119 || spa === 120) {
-            const refSpell = spells?.get(base1);
-            desc += refSpell ? ` → ${refSpell.name} [${base1}]` : ` (spell ID: ${base1})`;
-            if (base2 > 0) desc += ` +${base2} rate mod`;
-          }
-          // Damage mitigation
-          else if (spa === 132 || spa === 133 || spa === 327 ||
-                   spa === 461 || spa === 462 || spa === 463 || spa === 464) {
-            desc += formatEffectValue(base1);
-            if (max > 0) desc += ` (max: ${max})`;
-          }
-          // Aggro
-          else if (spa === 114 || spa === 92 || spa === 158 || spa === 365 ||
-                   spa === 366 || spa === 497 || spa === 504) {
-            desc += formatEffectValue(base1);
-          }
-          // Skill damage
-          else if (spa === 136 || spa === 174 || spa === 175 || spa === 188 ||
-                   spa === 297 || spa === 328 || spa === 434) {
-            desc += formatEffectValue(base1);
-            if (base2 > 0) {
-              const skillName = SKILL_NAMES[base2] || `Skill ${base2}`;
-              desc += ` (${skillName})`;
+          switch (valueKind) {
+            case 'percent':
+              desc += ` ${base1}%`;
+              break;
+            case 'perTick':
+              desc += ` ${base1}/tick`;
+              break;
+            case 'spellReference': {
+              const refSpell = spells?.get(base1);
+              desc += refSpell ? ` → ${refSpell.name} [${base1}]` : ` (spell ID: ${base1})`;
+              break;
             }
+            case 'skillReference':
+              desc += ` (${SKILL_NAMES[base1] || `Skill ${base1}`})`;
+              break;
+            case 'itemReference':
+              desc += ` (item ID: ${base1})`;
+              break;
+            case 'flat':
+              if (base1 !== 0) desc += formatEffectValue(base1);
+              break;
+            case 'raw':
+              if (spaName.startsWith('Limit:')) desc += ` ${base1}`;
+              else if (base1 !== 0) desc += ` (${base1})`;
+              break;
           }
-          // Absorb effects
-          else if (spa === 55 || spa === 54 || spa === 170 || spa === 179) {
-            desc += ` ${base1}`;
-            if (max > 0) desc += ` (max: ${max})`;
+
+          if (definition?.secondaryKind === 'skillReference' && base2 > 0) {
+            desc += ` (${SKILL_NAMES[base2] || `Skill ${base2}`})`;
+          } else if (definition?.secondaryKind === 'chancePercent' && base2 > 0) {
+            desc += ` (${base2}% chance)`;
+          } else if (definition?.secondaryKind === 'rateModifier' && base2 > 0) {
+            desc += ` +${base2} rate mod`;
           }
-          // Stacking/limit effects - show value
-          else if (spa === 148 || spa === 102 || spa === 103) {
-            desc += ` (${base1})`;
-          }
-          // Limit SPAs - show the limit value
-          else if (spaName.startsWith('Limit:')) {
-            desc += ` ${base1}`;
-          }
-          // Default: show numeric value if non-zero
-          else if (base1 !== 0) {
-            desc += formatEffectValue(base1);
-          }
+          if (definition?.showMaximum && max > 0) desc += ` (max: ${max})`;
 
           effects.push(desc);
         }
@@ -1062,8 +708,8 @@ function formatDuration(formula: number, value: number): string {
 
 function calculateDurationTicks(formula: number, value: number): number {
   // Returns duration in ticks (1 tick = 6 seconds)
-  // Some formulas depend on caster level, so we use max level (125) as estimate
-  const level = 125;
+  // Some formulas depend on caster level, so use the selected profile's cap.
+  const level = MAX_GAME_LEVEL;
   switch (formula) {
     case 0: return 0;
     case 1: return Math.min(Math.ceil(level / 2), value || 999);
@@ -1090,10 +736,10 @@ function buildLocalSpellData(spell: LocalSpell): SpellData {
 
   // Parse class levels
   const classes: Record<string, number> = {};
-  for (let i = 0; i < 16; i++) {
-    const level = parseInt(f[SF.CLASS_LEVEL_START + i]);
-    if (!isNaN(level) && level !== 255 && level > 0) {
-      classes[CLASS_IDS[i + 1]] = level;
+  for (let i = 0; i < CLASS_ID_LIST.length; i++) {
+    const level = getSpellClassLevel(f, CLASS_ID_LIST[i]);
+    if (isUsableSpellLevel(level)) {
+      classes[CLASS_IDS[CLASS_ID_LIST[i]]] = level;
     }
   }
 
@@ -1235,6 +881,7 @@ async function loadZones(): Promise<void> {
     zoneNameIndex.set(lowerName, existing);
   }
 
+  LOCAL_DATA_CONTEXT.caches.set('zones', zones);
   console.error(`[LocalData] Loaded ${zones.size} zones`);
 }
 
@@ -1553,63 +1200,7 @@ async function loadSpellRequirements(): Promise<void> {
 // ============ DBSTR_US.TXT PARSER ============
 
 // String types in dbstr_us.txt: object_id^string_type^text^extra^
-const DBSTR_TYPES = {
-  AA_NAME: 1,
-  AA_DESCRIPTION: 4,
-  SPELL_CATEGORY: 5,
-  SPELL_DESCRIPTION: 6,
-  COMBAT_ABILITY: 27,
-  BONUS_DESCRIPTION: 34,
-  SPELL_GROUP_NAME: 40,
-  FACTION_NAME: 45,
-  AUGMENT_GROUP: 46,
-  OVERSEER_MINION_SHORT: 52,
-  OVERSEER_MINION_FULL: 53,
-  OVERSEER_TRAIT: 54,
-  OVERSEER_QUEST_NAME: 56,
-  OVERSEER_QUEST_DESC: 57,
-  OVERSEER_MINION_BIO: 61,
-  MERCENARY_TIER: 22,
-  MERCENARY_DESC: 23,
-  MERCENARY_STANCE_NAME: 24,
-  MERCENARY_STANCE_DESC: 25,
-  MERCENARY_STANCE_SHORT: 26,
-  MERCENARY_TYPE: 36,
-  MERCENARY_ABILITY_NAME: 37,
-  MERCENARY_ABILITY_DESC: 38,
-  RACE_NAME: 11,
-  RACE_DESCRIPTION: 8,
-  CLASS_DESCRIPTION: 9,
-  DEITY_DESCRIPTION: 14,
-  ALT_CURRENCY: 17,
-  ALT_CURRENCY_DESC: 47,
-  TRIBUTE_NAME: 48,
-  TRIBUTE_DESC: 49,
-  GUILD_TRIBUTE_NAME: 50,
-  GUILD_TRIBUTE_DESC: 51,
-  OVERSEER_TRAIT_DESC: 55,
-  OVERSEER_JOB_NAME: 62,
-  OVERSEER_JOB_DESC: 63,
-  OVERSEER_ARCHETYPE_NAME: 64,
-  OVERSEER_INCAP_NAME: 58,
-  OVERSEER_INCAP_DESC: 59,
-  OVERSEER_DIFFICULTY: 66,
-  OVERSEER_QUEST_CATEGORY: 67,
-  ITEM_EFFECT_DESC: 43,
-  RESIST_TYPE: 39,
-  CURRENCY_NAME: 44,
-  BANNER_CATEGORY: 32,
-  EXPANSION_NAME: 20,
-  EVENT_BANNER: 30,
-  EVENT_DESCRIPTION: 31,
-  OVERSEER_SUCCESS: 68,
-  OVERSEER_FAILURE: 69,
-  CREATURE_RACE: 12,
-  STARTING_CITY: 15,
-  OVERSEER_JOB_CLASS_DESC: 65,
-  AUGMENT_SLOT_TYPE: 16,
-  ITEM_LORE_GROUP: 7,
-};
+const DBSTR_TYPES = CURRENT_PROFILE.schema.dbStringTypes;
 
 const OVERSEER_RARITIES: Record<number, string> = {
   1: 'Common',
@@ -1665,6 +1256,7 @@ async function loadDbStrings(types: number[]): Promise<void> {
       if (!dbStrings.has(t)) dbStrings.set(t, new Map());
     }
   }
+  LOCAL_DATA_CONTEXT.caches.set('dbStrings', dbStrings);
 }
 
 // ============ SPELL DESCRIPTIONS PARSER ============
@@ -1672,9 +1264,13 @@ async function loadDbStrings(types: number[]): Promise<void> {
 async function loadSpellDescriptions(): Promise<void> {
   if (spellDescriptions !== null) return;
 
-  await loadDbStrings([DBSTR_TYPES.SPELL_DESCRIPTION, DBSTR_TYPES.SPELL_CATEGORY]);
+  await loadDbStrings([DBSTR_TYPES.SPELL_DESCRIPTION, DBSTR_TYPES.SPELL_CATEGORY, DBSTR_TYPES.RESIST_TYPE]);
   spellDescriptions = dbStrings?.get(DBSTR_TYPES.SPELL_DESCRIPTION) || new Map();
   spellCategories = dbStrings?.get(DBSTR_TYPES.SPELL_CATEGORY) || new Map();
+  const resistNames = dbStrings?.get(DBSTR_TYPES.RESIST_TYPE) || new Map();
+  for (const [id, name] of resistNames) {
+    if (name.trim()) RESIST_TYPES[id] = name.trim();
+  }
   console.error(`[LocalData] ${spellDescriptions.size} spell descriptions, ${spellCategories.size} spell categories available`);
 }
 
@@ -1697,6 +1293,7 @@ async function loadFactions(): Promise<void> {
   console.error('[LocalData] Loading FactionBaseData.txt...');
   factions = new Map();
   factionNameIndex = new Map();
+  LOCAL_DATA_CONTEXT.caches.set('factions', factions);
 
   try {
     const data = await readGameFile(join('Resources', 'Faction', 'FactionBaseData.txt'));
@@ -1762,10 +1359,24 @@ async function loadFactions(): Promise<void> {
 
   // Load faction associations (starting faction values by race/class)
   factionModifierNames = new Map();
-  // Modifier names come from type 45: IDs 1-16 = classes, 51+ = races
+  // Modifier names come from the configured type-45-equivalent data set.
   for (const [id, name] of factionNames) {
-    if (id <= 16 || (id >= 51 && id <= 62) || name.startsWith('Race:') || name.startsWith('Class:')) {
+    if (CLASS_ID_LIST.includes(id) || name.startsWith('Race:') || name.startsWith('Class:') || name.startsWith('Deity:')) {
       factionModifierNames.set(id, name);
+    }
+
+    const normalized = name.replace(/^(Race|Class|Deity):\s*/i, '').trim().toLowerCase();
+    const race = Object.entries(RACE_IDS).find(([, value]) => value.toLowerCase() === normalized);
+    if (race) {
+      RACE_TO_FACTION_MODIFIER[race[1]] = id;
+      PLAYABLE_RACE_MODIFIER_IDS.add(id);
+    }
+    const classEntry = Object.entries(CLASS_IDS).find(([, value]) => value.toLowerCase() === normalized);
+    if (classEntry) CLASS_TO_FACTION_MODIFIER[parseInt(classEntry[0])] = id;
+    const deity = Object.keys(DEITY_TO_FACTION_MODIFIER).find(value => value.toLowerCase() === normalized);
+    if (deity) {
+      DEITY_TO_FACTION_MODIFIER[deity] = id;
+      DEITY_MODIFIER_IDS.add(id);
     }
   }
 
@@ -2004,7 +1615,7 @@ async function loadAchievementComponents(): Promise<void> {
 async function loadGameStrings(): Promise<void> {
   if (gameStrings !== null) return;
 
-  if (!isGameDataAvailable()) {
+  if (!isGamePathAvailable()) {
     gameStrings = new Map();
     return;
   }
@@ -2404,55 +2015,9 @@ async function loadMercenaryStances(): Promise<void> {
 
 // ============ RACE & CLASS INFO PARSER ============
 
-// eqstr_us.txt IDs for race descriptions (longer, lore-rich)
-const EQSTR_RACE_DESC: Record<number, number> = {
-  2: 3239,   // Barbarian
-  6: 3240,   // Dark Elf
-  8: 3241,   // Dwarf
-  3: 3242,   // Erudite
-  7: 3243,   // Half Elf
-  11: 3244,  // Halfling
-  5: 3245,   // High Elf
-  1: 3246,   // Human
-  128: 3247, // Iksar
-  10: 3248,  // Ogre
-  9: 3249,   // Troll
-  130: 3273, // Vah Shir
-  4: 3274,   // Wood Elf
-  330: 3316, // Froglok
-  12: 3339,  // Gnome
-};
-
-// eqstr_us.txt IDs for class descriptions (longer)
-const EQSTR_CLASS_DESC: Record<number, number> = {
-  8: 3317,   // Bard
-  15: 3318,  // Beastlord
-  2: 3319,   // Cleric
-  6: 3320,   // Druid
-  14: 3321,  // Enchanter
-  13: 3322,  // Magician
-  7: 3323,   // Monk
-  11: 3324,  // Necromancer
-  3: 3325,   // Paladin
-  4: 3326,   // Ranger
-  9: 3327,   // Rogue
-  5: 3328,   // Shadow Knight
-  10: 3329,  // Shaman
-  1: 3330,   // Warrior
-  12: 3331,  // Wizard
-  16: 3332,  // Berserker
-};
-
-// eqstr_us.txt IDs for stat descriptions
-const EQSTR_STAT_DESC: Record<string, number> = {
-  'Strength': 3332,
-  'Stamina': 3333,
-  'Agility': 3334,
-  'Dexterity': 3335,
-  'Wisdom': 3336,
-  'Intelligence': 3337,
-  'Charisma': 3338,
-};
+const EQSTR_RACE_DESC = CURRENT_PROFILE.rules.raceDescriptionStringIds;
+const EQSTR_CLASS_DESC = CURRENT_PROFILE.rules.classDescriptionStringIds;
+const EQSTR_STAT_DESC = CURRENT_PROFILE.rules.statDescriptionStringIds;
 
 async function loadRaceClassInfo(): Promise<void> {
   if (raceDescriptions !== null) return;
@@ -2462,7 +2027,7 @@ async function loadRaceClassInfo(): Promise<void> {
   statDescriptions = new Map();
   deityNames = new Map();
 
-  if (!isGameDataAvailable()) return;
+  if (!isGamePathAvailable()) return;
 
   console.error('[LocalData] Loading race/class info...');
 
@@ -2780,7 +2345,8 @@ async function loadMapPOIs(zoneName: string): Promise<MapPOI[]> {
   const key = zoneName.toLowerCase();
   if (mapCache.has(key)) return mapCache.get(key)!;
 
-  if (!isGameDataAvailable()) return [];
+  // Map geometry and labels are self-describing and remain safe when a spell schema is unknown.
+  if (!isGamePathAvailable()) return [];
 
   await buildMapDirIndex();
   if (!mapDirIndex || mapDirIndex.size === 0) {
@@ -2935,9 +2501,9 @@ export async function searchSpellsByName(query: string): Promise<string> {
       // Get class info
       const classes: string[] = [];
       let minLevel = 255;
-      const CLASS_NAMES_SHORT = ['WAR','CLR','PAL','RNG','SHD','DRU','MNK','BRD','ROG','SHM','NEC','WIZ','MAG','ENC','BST','BER'];
-      for (let c = 0; c < 16; c++) {
-        const lvl = parseInt(f[SF.CLASS_LEVEL_START + c]);
+      const CLASS_NAMES_SHORT = CLASS_ID_LIST.map(classId => CLASS_SHORT[classId] || `C${classId}`);
+      for (let c = 0; c < CLASS_ID_LIST.length; c++) {
+        const lvl = getSpellClassLevel(f, CLASS_ID_LIST[c]);
         if (!isNaN(lvl) && lvl > 0 && lvl < 255) {
           classes.push(`${CLASS_NAMES_SHORT[c]}(${lvl})`);
           if (lvl < minLevel) minLevel = lvl;
@@ -3005,7 +2571,7 @@ export async function searchSpellsByResist(resistType: string, className?: strin
     classIndex = classId - 1;
   }
 
-  const CLASS_NAMES_SHORT = ['WAR','CLR','PAL','RNG','SHD','DRU','MNK','BRD','ROG','SHM','NEC','WIZ','MAG','ENC','BST','BER'];
+  const CLASS_NAMES_SHORT = CLASS_ID_LIST.map(classId => CLASS_SHORT[classId] || `C${classId}`);
   const matches: { id: number; name: string; level: number; classes: string[]; category?: string; beneficial: boolean }[] = [];
 
   for (const [id, spell] of spells) {
@@ -3018,7 +2584,7 @@ export async function searchSpellsByResist(resistType: string, className?: strin
     // Class filter
     let classLevel = 0;
     if (classIndex !== undefined) {
-      const lvl = parseInt(f[SF.CLASS_LEVEL_START + classIndex]);
+      const lvl = getSpellClassLevel(f, classId);
       if (isNaN(lvl) || lvl === 255 || lvl <= 0) continue;
       classLevel = lvl;
     }
@@ -3026,8 +2592,8 @@ export async function searchSpellsByResist(resistType: string, className?: strin
     // Get class info
     const classes: string[] = [];
     let minLevel = 255;
-    for (let c = 0; c < 16; c++) {
-      const lvl = parseInt(f[SF.CLASS_LEVEL_START + c]);
+    for (let c = 0; c < CLASS_ID_LIST.length; c++) {
+      const lvl = getSpellClassLevel(f, CLASS_ID_LIST[c]);
       if (!isNaN(lvl) && lvl > 0 && lvl < 255) {
         classes.push(`${CLASS_NAMES_SHORT[c]}(${lvl})`);
         if (lvl < minLevel) minLevel = lvl;
@@ -3137,7 +2703,7 @@ export async function searchSpellsByTarget(targetType: string, className?: strin
     classIndex = classId - 1;
   }
 
-  const CLASS_NAMES_SHORT = ['WAR','CLR','PAL','RNG','SHD','DRU','MNK','BRD','ROG','SHM','NEC','WIZ','MAG','ENC','BST','BER'];
+  const CLASS_NAMES_SHORT = CLASS_ID_LIST.map(classId => CLASS_SHORT[classId] || `C${classId}`);
   const matches: { id: number; name: string; level: number; classes: string[]; category?: string; targetName: string }[] = [];
 
   for (const [id, spell] of spells) {
@@ -3150,7 +2716,7 @@ export async function searchSpellsByTarget(targetType: string, className?: strin
     // Class filter
     let classLevel = 0;
     if (classIndex !== undefined) {
-      const lvl = parseInt(f[SF.CLASS_LEVEL_START + classIndex]);
+      const lvl = getSpellClassLevel(f, classId);
       if (isNaN(lvl) || lvl === 255 || lvl <= 0) continue;
       classLevel = lvl;
     }
@@ -3158,8 +2724,8 @@ export async function searchSpellsByTarget(targetType: string, className?: strin
     // Get class info
     const classes: string[] = [];
     let minLevel = 255;
-    for (let c = 0; c < 16; c++) {
-      const lvl = parseInt(f[SF.CLASS_LEVEL_START + c]);
+    for (let c = 0; c < CLASS_ID_LIST.length; c++) {
+      const lvl = getSpellClassLevel(f, CLASS_ID_LIST[c]);
       if (!isNaN(lvl) && lvl > 0 && lvl < 255) {
         classes.push(`${CLASS_NAMES_SHORT[c]}(${lvl})`);
         if (lvl < minLevel) minLevel = lvl;
@@ -3231,7 +2797,7 @@ export async function searchSpellsByDescription(query: string, className?: strin
     classIndex = classId - 1;
   }
 
-  const CLASS_NAMES_SHORT = ['WAR','CLR','PAL','RNG','SHD','DRU','MNK','BRD','ROG','SHM','NEC','WIZ','MAG','ENC','BST','BER'];
+  const CLASS_NAMES_SHORT = CLASS_ID_LIST.map(classId => CLASS_SHORT[classId] || `C${classId}`);
   const matches: { id: number; name: string; desc: string; classes: string[] }[] = [];
 
   for (const [spellId, desc] of spellDescriptions) {
@@ -3242,14 +2808,14 @@ export async function searchSpellsByDescription(query: string, className?: strin
 
     // Class filter
     if (classIndex !== undefined) {
-      const lvl = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]);
+      const lvl = getSpellClassLevel(spell.fields, classId);
       if (isNaN(lvl) || lvl === 255 || lvl <= 0) continue;
     }
 
     // Get class info
     const classes: string[] = [];
-    for (let c = 0; c < 16; c++) {
-      const lvl = parseInt(spell.fields[SF.CLASS_LEVEL_START + c]);
+    for (let c = 0; c < CLASS_ID_LIST.length; c++) {
+      const lvl = getSpellClassLevel(spell.fields, CLASS_ID_LIST[c]);
       if (!isNaN(lvl) && lvl > 0 && lvl < 255) {
         classes.push(`${CLASS_NAMES_SHORT[c]}(${lvl})`);
       }
@@ -3337,7 +2903,7 @@ export async function searchTimerGroup(timerGroupOrSpell: string, className?: st
     classIndex = classId - 1;
   }
 
-  const CLASS_NAMES_SHORT = ['WAR','CLR','PAL','RNG','SHD','DRU','MNK','BRD','ROG','SHM','NEC','WIZ','MAG','ENC','BST','BER'];
+  const CLASS_NAMES_SHORT = CLASS_ID_LIST.map(classId => CLASS_SHORT[classId] || `C${classId}`);
   const matches: { id: number; name: string; level: number; recast: number; classes: string[] }[] = [];
 
   for (const [spellId, spell] of spells) {
@@ -3346,15 +2912,15 @@ export async function searchTimerGroup(timerGroupOrSpell: string, className?: st
 
     // Class filter
     if (classIndex !== undefined) {
-      const lvl = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]);
+      const lvl = getSpellClassLevel(spell.fields, classId);
       if (isNaN(lvl) || lvl === 255 || lvl <= 0) continue;
     }
 
     // Get class info and min level
     const classes: string[] = [];
     let minLevel = 999;
-    for (let c = 0; c < 16; c++) {
-      const lvl = parseInt(spell.fields[SF.CLASS_LEVEL_START + c]);
+    for (let c = 0; c < CLASS_ID_LIST.length; c++) {
+      const lvl = getSpellClassLevel(spell.fields, CLASS_ID_LIST[c]);
       if (!isNaN(lvl) && lvl > 0 && lvl < 255) {
         classes.push(`${CLASS_NAMES_SHORT[c]}(${lvl})`);
         if (lvl < minLevel) minLevel = lvl;
@@ -3553,7 +3119,7 @@ export async function getLocalSpell(id: string): Promise<SpellData | null> {
   }
 
   // Add stacking info if available
-  await loadSpellStacking();
+  if (isLocalCapabilityEnabled('spellStacking')) await loadSpellStacking();
   const stackInfo = spellStacking?.get(spellId);
   if (stackInfo && stackInfo.length > 0) {
     const stackEffects = stackInfo.map(s => {
@@ -4192,7 +3758,7 @@ export async function getSpellsByClass(className: string, level?: number, catego
   const lowerCategory = category?.toLowerCase();
 
   for (const [id, spell] of spells) {
-    const classLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]);
+    const classLevel = getSpellClassLevel(spell.fields, classId);
     if (isNaN(classLevel) || classLevel === 255 || classLevel <= 0) continue;
 
     if (level !== undefined && classLevel !== level) continue;
@@ -4313,7 +3879,7 @@ export async function searchSpellsByEffect(effectName: string, className?: strin
   for (const [id, spell] of spells) {
     // Class filter
     if (classIndex !== undefined) {
-      const classLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]);
+      const classLevel = getSpellClassLevel(spell.fields, classId);
       if (isNaN(classLevel) || classLevel === 255 || classLevel <= 0) continue;
     }
 
@@ -4362,7 +3928,7 @@ export async function searchSpellsByEffect(effectName: string, className?: strin
 
     let level: number | undefined;
     if (classIndex !== undefined) {
-      level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]);
+      level = getSpellClassLevel(spell.fields, classId);
     }
 
     results.push({ id, name: spell.name, level, effectDesc });
@@ -4482,7 +4048,7 @@ export async function getFaction(id: string): Promise<string> {
       PLAYABLE_RACE_MODIFIER_IDS.has(sv.modifierId)
     );
     const classEntries = faction.startingValues.filter(sv =>
-      sv.modifierId >= 1 && sv.modifierId <= 16 &&
+      Object.values(CLASS_TO_FACTION_MODIFIER).includes(sv.modifierId) &&
       !factionModifierNames?.get(sv.modifierId)?.startsWith('Race:')
     );
 
@@ -4701,7 +4267,7 @@ export async function getFactionsByClass(className: string): Promise<string> {
   }
 
   const displayClass = CLASS_IDS[classId];
-  const modId = classId; // Class modifier IDs are same as class IDs (1-16)
+  const modId = CLASS_TO_FACTION_MODIFIER[classId];
 
   const factionStandings: { id: number; name: string; value: number; standing: string; category?: string }[] = [];
 
@@ -6583,7 +6149,7 @@ async function loadHelpTopics(): Promise<void> {
   if (helpTopics !== null) return;
   helpTopics = new Map();
 
-  if (!isGameDataAvailable()) return;
+  if (!isGamePathAvailable()) return;
 
   const helpDir = join(EQ_GAME_PATH, 'Help');
   if (!existsSync(helpDir)) return;
@@ -6754,8 +6320,8 @@ export async function getSharedSpells(class1: string, class2: string, level?: nu
   const shared: { id: number; name: string; level1: number; level2: number; category?: string }[] = [];
 
   for (const [id, spell] of spells) {
-    const lv1 = parseInt(spell.fields[SF.CLASS_LEVEL_START + idx1]);
-    const lv2 = parseInt(spell.fields[SF.CLASS_LEVEL_START + idx2]);
+    const lv1 = getSpellClassLevel(spell.fields, CLASS_ID_LIST[idx1]);
+    const lv2 = getSpellClassLevel(spell.fields, CLASS_ID_LIST[idx2]);
     if (isNaN(lv1) || lv1 === 255 || lv1 <= 0) continue;
     if (isNaN(lv2) || lv2 === 255 || lv2 <= 0) continue;
 
@@ -6831,10 +6397,10 @@ export async function getSpellLine(spellName: string): Promise<string> {
         lowerName.startsWith(lowerBase + ' rk.') ||
         (lowerName.startsWith(lowerBase + ' ') && /^(ii|iii|iv|v|vi|vii|viii|ix|x)$/i.test(spell.name.substring(baseName.length + 1).trim()))) {
       const classes: { className: string; level: number }[] = [];
-      for (let i = 0; i < 16; i++) {
-        const lv = parseInt(spell.fields[SF.CLASS_LEVEL_START + i]);
+      for (let i = 0; i < CLASS_ID_LIST.length; i++) {
+        const lv = getSpellClassLevel(spell.fields, CLASS_ID_LIST[i]);
         if (!isNaN(lv) && lv !== 255 && lv > 0) {
-          classes.push({ className: CLASS_IDS[i + 1], level: lv });
+          classes.push({ className: CLASS_IDS[CLASS_ID_LIST[i]], level: lv });
         }
       }
       if (classes.length > 0) {
@@ -6849,10 +6415,10 @@ export async function getSpellLine(spellName: string): Promise<string> {
     for (const [id, spell] of spells) {
       if (spell.name.toLowerCase().includes(lowerBase)) {
         const classes: { className: string; level: number }[] = [];
-        for (let i = 0; i < 16; i++) {
-          const lv = parseInt(spell.fields[SF.CLASS_LEVEL_START + i]);
+        for (let i = 0; i < CLASS_ID_LIST.length; i++) {
+          const lv = getSpellClassLevel(spell.fields, CLASS_ID_LIST[i]);
           if (!isNaN(lv) && lv !== 255 && lv > 0) {
-            classes.push({ className: CLASS_IDS[i + 1], level: lv });
+            classes.push({ className: CLASS_IDS[CLASS_ID_LIST[i]], level: lv });
           }
         }
         if (classes.length > 0) {
@@ -6922,7 +6488,7 @@ export async function searchSpellsByBeneficial(className: string, beneficial: bo
   const matching: { id: number; name: string; level: number; category?: string; target: string }[] = [];
 
   for (const [id, spell] of spells) {
-    const classLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]);
+    const classLevel = getSpellClassLevel(spell.fields, classId);
     if (isNaN(classLevel) || classLevel === 255 || classLevel <= 0) continue;
     if (level !== undefined && classLevel > level) continue;
 
@@ -7000,15 +6566,15 @@ export async function getExclusiveSpells(className: string, level?: number): Pro
   const exclusive: { id: number; name: string; level: number; category?: string }[] = [];
 
   for (const [id, spell] of spells) {
-    const classLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]);
+    const classLevel = getSpellClassLevel(spell.fields, classId);
     if (isNaN(classLevel) || classLevel === 255 || classLevel <= 0) continue;
     if (level !== undefined && classLevel > level) continue;
 
     // Check if no other class can use this spell
     let otherClassHas = false;
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < CLASS_ID_LIST.length; i++) {
       if (i === classIndex) continue;
-      const lv = parseInt(spell.fields[SF.CLASS_LEVEL_START + i]);
+      const lv = getSpellClassLevel(spell.fields, CLASS_ID_LIST[i]);
       if (!isNaN(lv) && lv !== 255 && lv > 0) {
         otherClassHas = true;
         break;
@@ -7108,8 +6674,8 @@ export async function compareClasses(class1: string, class2: string): Promise<st
   const catsShared = new Map<string, number>();
 
   for (const [, spell] of spells) {
-    const lv1 = parseInt(spell.fields[SF.CLASS_LEVEL_START + idx1]);
-    const lv2 = parseInt(spell.fields[SF.CLASS_LEVEL_START + idx2]);
+    const lv1 = getSpellClassLevel(spell.fields, CLASS_ID_LIST[idx1]);
+    const lv2 = getSpellClassLevel(spell.fields, CLASS_ID_LIST[idx2]);
     const has1 = !isNaN(lv1) && lv1 !== 255 && lv1 > 0;
     const has2 = !isNaN(lv2) && lv2 !== 255 && lv2 > 0;
 
@@ -7251,7 +6817,7 @@ export async function searchSpellsAdvanced(criteria: {
     // Class filter
     let classLevel: number | undefined;
     if (classIndex !== undefined) {
-      classLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]);
+      classLevel = getSpellClassLevel(spell.fields, classId);
       if (isNaN(classLevel) || classLevel === 255 || classLevel <= 0) continue;
       if (criteria.minLevel !== undefined && classLevel < criteria.minLevel) continue;
       if (criteria.maxLevel !== undefined && classLevel > criteria.maxLevel) continue;
@@ -7378,7 +6944,7 @@ export async function getClassSpellSummary(className: string): Promise<string> {
   let maxLevel = 0;
 
   for (const [, spell] of spells) {
-    const classLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]);
+    const classLevel = getSpellClassLevel(spell.fields, classId);
     if (isNaN(classLevel) || classLevel === 255 || classLevel <= 0) continue;
 
     totalSpells++;
@@ -7561,16 +7127,51 @@ export async function compareDeities(deity1: string, deity2: string): Promise<st
 
 export async function getLocalDataStatus(): Promise<string> {
   const available = isGameDataAvailable();
+  const diagnostics = LOCAL_DATA_CONTEXT.diagnostics;
   const lines = [
     '## Local EverQuest Game Data',
     '',
-    `**Game Path:** ${EQ_GAME_PATH}`,
+    `**Game Path:** ${EQ_GAME_PATH || 'Not configured'}`,
     `**Data Available:** ${available ? 'Yes' : 'No'}`,
+    `**Profile:** ${CURRENT_PROFILE.id} (${CURRENT_PROFILE.displayName})`,
+    `**Profile Source:** ${diagnostics.source}`,
+    ...(diagnostics.profileFile ? [`**Profile File:** ${diagnostics.profileFile}`] : []),
+    `**Selection Result:** ${diagnostics.status}`,
+    `**Schema Signature:** ${diagnostics.schemaSignature}`,
+    `**Spell Class Columns:** ${SF.CLASS_LEVEL_START}-${SF.CLASS_LEVEL_END} (${CLASS_ID_LIST.join(', ')})`,
+    `**Spell Effect Locator:** ${CURRENT_PROFILE.schema.effectLocator.mode}${CURRENT_PROFILE.schema.effectLocator.expectedColumn !== undefined ? `; expected column ${CURRENT_PROFILE.schema.effectLocator.expectedColumn}` : ''}`,
+    `**Level Cap:** ${MAX_GAME_LEVEL}`,
+    `**Active Classes:** ${CLASS_ID_LIST.map(id => CLASS_IDS[id]).join(', ')}`,
+    `**Active Races:** ${Object.values(RACE_IDS).join(', ')}`,
+    ...(Object.keys(CURRENT_PROFILE.rules.inactiveRaces).length > 0
+      ? [`**Inactive Races:** ${Object.values(CURRENT_PROFILE.rules.inactiveRaces).join(', ')}`]
+      : []),
     '',
   ];
+  lines.push('### Metadata Sources');
+  for (const [fact, source] of Object.entries(CURRENT_PROFILE.rules.authoritativeMetadataSources)) {
+    lines.push(`- **${fact}:** ${source.strategy}${source.files.length > 0 ? ` (${source.files.join(', ')})` : ' (bundled verified fallback)'}`);
+  }
+  lines.push('');
+
+  if (diagnostics.autoEvidence.length > 0) {
+    lines.push('### Selection Evidence', ...diagnostics.autoEvidence.map(item => `- ${item}`), '');
+  }
+  const warnings = diagnostics.checks.filter(check => !check.passed);
+  if (warnings.length > 0) {
+    lines.push('### Validation Findings', ...warnings.map(check => `- **${check.severity}:** ${check.detail}`), '');
+  }
+
+  lines.push('### Capabilities');
+  for (const [capability, enabled] of Object.entries(diagnostics.capabilities).sort(([a], [b]) => a.localeCompare(b))) {
+    lines.push(`- **${capability}:** ${enabled ? 'available' : 'unsupported or missing'}`);
+  }
+  lines.push('');
 
   if (!available) {
-    lines.push('Set the `EQ_GAME_PATH` environment variable to your EQ installation directory.');
+    lines.push(diagnostics.status === 'unavailable'
+      ? 'Set the `EQ_GAME_PATH` environment variable to your EQ installation directory.'
+      : 'Version-sensitive local tools are disabled until the selected profile validates. Run `npm run localdata:validate`.');
     return lines.join('\n');
   }
 
@@ -7624,7 +7225,7 @@ export async function getLocalDataStatus(): Promise<string> {
 export async function listAllRaces(): Promise<string> {
   await loadRaceClassInfo();
 
-  const lines = ['# All Playable Races (16)', ''];
+  const lines = [`# All Playable Races (${Object.keys(RACE_IDS).length})`, ''];
   lines.push('| Race | Classes | Deities | Base Stats (STR/STA/AGI/DEX/WIS/INT/CHA) |');
   lines.push('|------|---------|---------|------------------------------------------|');
 
@@ -7664,7 +7265,7 @@ export async function listAllClasses(): Promise<string> {
   await loadRaceClassInfo();
   await loadSpells();
 
-  const lines = ['# All Classes (16)', ''];
+  const lines = [`# All Classes (${CLASS_ID_LIST.length})`, ''];
   lines.push('| Class | Short | Races | Spells | Type |');
   lines.push('|-------|-------|-------|--------|------|');
 
@@ -7672,20 +7273,20 @@ export async function listAllClasses(): Promise<string> {
   const spellCounts: Record<number, number> = {};
   if (spells) {
     for (const spell of spells.values()) {
-      for (let i = 0; i < 16; i++) {
-        const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + i]) || 255;
+      for (let i = 0; i < CLASS_ID_LIST.length; i++) {
+        const level = getSpellClassLevel(spell.fields, CLASS_ID_LIST[i]) || 255;
         if (level > 0 && level < 255) {
-          const classId = i + 1;
-          spellCounts[classId] = (spellCounts[classId] || 0) + 1;
+          const spellClassId = CLASS_ID_LIST[i];
+          spellCounts[spellClassId] = (spellCounts[spellClassId] || 0) + 1;
         }
       }
     }
   }
 
   // Classify as melee/hybrid/caster
-  const meleeClasses = new Set([1, 7, 9, 16]); // WAR, MNK, ROG, BER
-  const hybridClasses = new Set([3, 4, 5, 8, 10, 15]); // PAL, RNG, SHD, BRD, SHM, BST
-  const casterClasses = new Set([2, 6, 11, 12, 13, 14]); // CLR, DRU, NEC, WIZ, MAG, ENC
+  const meleeClasses = classIdsWithTag('archetype:melee'); // WAR, MNK, ROG, BER
+  const hybridClasses = classIdsWithTag('archetype:hybrid'); // PAL, RNG, SHD, BRD, SHM, BST
+  const casterClasses = classIdsWithTag('archetype:caster'); // CLR, DRU, NEC, WIZ, MAG, ENC
 
   for (const [classId, className] of Object.entries(CLASS_IDS)) {
     const id = parseInt(classId);
@@ -7894,7 +7495,7 @@ export async function getClassAbilitiesAtLevel(className: string, level: number)
   const spellsAtLevel: { name: string; category: string; beneficial: boolean; targetType: string }[] = [];
 
   for (const spell of spells.values()) {
-    const spellLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const spellLevel = getSpellClassLevel(spell.fields, classId) || 255;
     if (spellLevel !== level) continue;
 
     const name = spell.fields[SF.NAME];
@@ -7997,7 +7598,7 @@ export async function searchSpellsByCastTime(className: string, maxCastMs?: numb
   const matches: { name: string; level: number; castTime: number; category: string; beneficial: boolean }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const castTime = parseInt(spell.fields[SF.CAST_TIME]) || 0; // in milliseconds
@@ -8098,15 +7699,9 @@ export async function getLevelingZonesGuide(): Promise<string> {
   const lines = ['# EverQuest Leveling Zones Guide', ''];
 
   // Define level tiers matching EQ's progression
-  const tiers = [
-    { label: '1-20', min: 1, max: 20 },
-    { label: '21-40', min: 21, max: 40 },
-    { label: '41-60', min: 41, max: 60 },
-    { label: '61-80', min: 61, max: 80 },
-    { label: '81-100', min: 81, max: 100 },
-    { label: '101-120', min: 101, max: 120 },
-    { label: '121+', min: 121, max: 999 },
-  ];
+  const tiers = configuredBrackets([
+    [1, 20], [21, 40], [41, 60], [61, 80], [81, 100], [101, 120], [121, Number.MAX_SAFE_INTEGER],
+  ]).map(([min, max]) => ({ label: `${min}-${max}`, min, max }));
 
   const tierZones: Record<string, { name: string; min: number; max: number }[]> = {};
   for (const tier of tiers) tierZones[tier.label] = [];
@@ -8335,7 +7930,7 @@ export async function searchSpellsByRecastTime(className: string, maxRecastSec?:
   const matches: { name: string; level: number; recastTime: number; category: string; timerId: number }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const recastTime = parseInt(spell.fields[SF.RECAST_TIME]) || 0; // in milliseconds
@@ -8475,8 +8070,8 @@ export async function getCharacterCreationGuide(role?: string): Promise<string> 
       13: 'Caster DPS', 14: 'CC/Utility', 15: 'Melee DPS', 16: 'Melee DPS',
     };
 
-    const meleeClasses = new Set([1, 7, 9, 16]);
-    const hybridClasses = new Set([3, 4, 5, 8, 10, 15]);
+    const meleeClasses = classIdsWithTag('archetype:melee');
+    const hybridClasses = classIdsWithTag('archetype:hybrid');
 
     for (const [classId, className] of Object.entries(CLASS_IDS)) {
       const id = parseInt(classId);
@@ -8511,7 +8106,7 @@ export async function searchSpellsByRange(className: string, maxRange?: number, 
   const matches: { name: string; level: number; range: number; aeRange: number; category: string; target: string; beneficial: boolean }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const range = parseInt(spell.fields[SF.RANGE]) || 0;
@@ -8587,7 +8182,7 @@ export async function searchSpellsByManaCost(className: string, maxMana?: number
   const matches: { name: string; level: number; mana: number; endurance: number; category: string; beneficial: boolean; castTime: number }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const mana = parseInt(spell.fields[SF.MANA]) || 0;
@@ -8662,7 +8257,7 @@ export async function searchSpellsByDuration(className: string, maxDurationSec?:
   const matches: { name: string; level: number; durationSec: number; durationStr: string; category: string; beneficial: boolean; target: string }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const durationFormula = parseInt(spell.fields[SF.DURATION_FORMULA]) || 0;
@@ -8798,7 +8393,7 @@ export async function searchSpellsByPushback(className: string, minPushback?: nu
   const matches: { name: string; level: number; pushBack: number; pushUp: number; category: string; target: string; range: number }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const pushBack = parseFloat(spell.fields[SF.PUSH_BACK]) || 0;
@@ -8919,7 +8514,7 @@ export async function searchSpellsByRecoveryTime(className: string, maxRecoveryM
   const matches: { name: string; level: number; recoveryTime: number; castTime: number; category: string; beneficial: boolean }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const recoveryTime = parseInt(spell.fields[SF.RECOVERY_TIME]) || 0;
@@ -9051,21 +8646,8 @@ export async function getZoneLevelStatistics(): Promise<string> {
   const lines = ['# EverQuest Zone Level Statistics', ''];
 
   // Count zones by level bands
-  const bands: { label: string; min: number; max: number; zones: string[] }[] = [
-    { label: '1-10', min: 1, max: 10, zones: [] },
-    { label: '11-20', min: 11, max: 20, zones: [] },
-    { label: '21-30', min: 21, max: 30, zones: [] },
-    { label: '31-40', min: 31, max: 40, zones: [] },
-    { label: '41-50', min: 41, max: 50, zones: [] },
-    { label: '51-60', min: 51, max: 60, zones: [] },
-    { label: '61-70', min: 61, max: 70, zones: [] },
-    { label: '71-80', min: 71, max: 80, zones: [] },
-    { label: '81-90', min: 81, max: 90, zones: [] },
-    { label: '91-100', min: 91, max: 100, zones: [] },
-    { label: '101-110', min: 101, max: 110, zones: [] },
-    { label: '111-120', min: 111, max: 120, zones: [] },
-    { label: '121+', min: 121, max: 999, zones: [] },
-  ];
+  const bands: { label: string; min: number; max: number; zones: string[] }[] = TEN_LEVEL_BRACKETS
+    .map(([min, max]) => ({ label: `${min}-${max}`, min, max, zones: [] }));
 
   let hasLevel = 0;
   let noLevel = 0;
@@ -9111,7 +8693,7 @@ export async function getZoneLevelStatistics(): Promise<string> {
   for (const zone of zones.values()) {
     if (zone.levelMin <= 0) continue;
     const effectiveMax = zone.levelMax > 0 ? zone.levelMax : zone.levelMin;
-    for (let l = zone.levelMin; l <= Math.min(effectiveMax, 130); l++) {
+    for (let l = zone.levelMin; l <= Math.min(effectiveMax, MAX_GAME_LEVEL); l++) {
       levelCounts.set(l, (levelCounts.get(l) || 0) + 1);
     }
   }
@@ -9362,7 +8944,7 @@ export async function searchSpellsBySubcategory(className: string, subcategory: 
     // List available subcategories used by this class
     const classCats = new Map<number, { name: string; count: number }>();
     for (const spell of spells.values()) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+      const level = getSpellClassLevel(spell.fields, classId) || 255;
       if (level <= 0 || level >= 255) continue;
       const subCatId = parseInt(spell.fields[SF.SUBCATEGORY]) || 0;
       if (subCatId === 0) continue;
@@ -9383,7 +8965,7 @@ export async function searchSpellsBySubcategory(className: string, subcategory: 
   const matches: { name: string; level: number; category: string; beneficial: boolean; target: string; mana: number }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const subCatId = parseInt(spell.fields[SF.SUBCATEGORY]) || 0;
@@ -9867,7 +9449,7 @@ export async function searchSpellsWithRecourse(className?: string): Promise<stri
     if (!recourseId || recourseId <= 0) continue;
 
     if (classId) {
-      const classLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]);
+      const classLevel = getSpellClassLevel(spell.fields, classId);
       if (isNaN(classLevel) || classLevel > 254) continue;
 
       const recourseSpell = spells.get(recourseId);
@@ -9878,8 +9460,8 @@ export async function searchSpellsWithRecourse(className?: string): Promise<stri
       results.push({ name: spell.name, level: classLevel, recourseId, recourseName, category });
     } else {
       let minLevel = 255;
-      for (let c = 0; c < 16; c++) {
-        const lvl = parseInt(spell.fields[SF.CLASS_LEVEL_START + c]);
+      for (let c = 0; c < CLASS_ID_LIST.length; c++) {
+        const lvl = getSpellClassLevel(spell.fields, CLASS_ID_LIST[c]);
         if (!isNaN(lvl) && lvl < minLevel) minLevel = lvl;
       }
       if (minLevel > 254) continue;
@@ -9961,7 +9543,7 @@ export async function compareBaseStats(class1: string, class2: string, level?: n
       lines.push(`| ${s.label} | ${fmt(s.v1)} | ${fmt(s.v2)} | ${diffStr} |`);
     }
   } else {
-    const milestones = [1, 10, 20, 30, 40, 50, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120, 125];
+    const milestones = configuredMilestones([1, 10, 20, 30, 40, 50, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120]);
 
     lines.push('## HP Comparison', '');
     lines.push(`| Level | ${name1} | ${name2} | Advantage |`);
@@ -10020,7 +9602,7 @@ export async function compareSkillCaps(class1: string, class2: string, level?: n
 
   const name1 = CLASS_IDS[classId1];
   const name2 = CLASS_IDS[classId2];
-  const targetLevel = level || 125; // Default to max level
+  const targetLevel = level || MAX_GAME_LEVEL; // Default to the selected profile cap
 
   const entries1 = skillCaps.filter(e => e.classId === classId1 && e.level === targetLevel);
   const entries2 = skillCaps.filter(e => e.classId === classId2 && e.level === targetLevel);
@@ -10099,7 +9681,7 @@ export async function getBaseStatOverview(level: number): Promise<string> {
   if (!baseStats || baseStats.length === 0) return 'Base stat data not available.';
 
   const entries = baseStats.filter(e => e.level === level);
-  if (entries.length === 0) return `No base stat data found at level ${level}. Try levels 1-125.`;
+  if (entries.length === 0) return `No base stat data found at level ${level}. Try levels 1-${MAX_GAME_LEVEL}.`;
 
   const lines = [`# All Classes Base Stats at Level ${level}`, ''];
 
@@ -10242,18 +9824,18 @@ export async function getSkillOverview(): Promise<string> {
 
   const lines = ['# EverQuest Skill Overview', ''];
 
-  // Build skill -> classes map at max level (125)
+  // Build skill -> classes map at the selected profile cap
   const skillClasses = new Map<number, Map<number, number>>(); // skillId -> classId -> cap
 
   for (const entry of skillCaps) {
-    if (entry.level !== 125 || entry.cap <= 0) continue;
+    if (entry.level !== MAX_GAME_LEVEL || entry.cap <= 0) continue;
     if (!skillClasses.has(entry.skillId)) skillClasses.set(entry.skillId, new Map());
     skillClasses.get(entry.skillId)!.set(entry.classId, entry.cap);
   }
 
   const sortedSkills = [...skillClasses.entries()].sort((a, b) => a[0] - b[0]);
 
-  lines.push(`**${sortedSkills.length} skills** at level 125`, '');
+  lines.push(`**${sortedSkills.length} skills** at level ${MAX_GAME_LEVEL}`, '');
 
   // Combat skills
   const combatSkillIds = [0, 1, 2, 3, 36, 77, 7, 8, 10, 11, 15, 16, 19, 20, 22, 23, 26, 28, 30, 33, 34, 37, 38, 52, 73, 74, 76, 21];
@@ -10261,7 +9843,7 @@ export async function getSkillOverview(): Promise<string> {
   const bardSkillIds = [12, 41, 49, 54, 70];
   const rogueSkillIds = [6, 9, 17, 25, 29, 35, 42, 48, 56, 62, 64, 65, 71, 75];
 
-  const classHeaders = Object.entries(CLASS_IDS).slice(0, 16).map(([, name]) => name.substring(0, 3).toUpperCase());
+  const classHeaders = CLASS_ID_LIST.map(classId => CLASS_IDS[classId].substring(0, 3).toUpperCase());
 
   lines.push('## Combat Skills', '');
   lines.push('| Skill | ' + classHeaders.join(' | ') + ' |');
@@ -10271,7 +9853,7 @@ export async function getSkillOverview(): Promise<string> {
     if (!combatSkillIds.includes(skillId)) continue;
     const skillName = SKILL_NAMES[skillId] || `Skill ${skillId}`;
     const caps = [];
-    for (let c = 1; c <= 16; c++) {
+    for (const c of CLASS_ID_LIST) {
       const cap = classMap.get(c);
       caps.push(cap ? String(cap) : '-');
     }
@@ -10286,7 +9868,7 @@ export async function getSkillOverview(): Promise<string> {
     if (!magicSkillIds.includes(skillId)) continue;
     const skillName = SKILL_NAMES[skillId] || `Skill ${skillId}`;
     const caps = [];
-    for (let c = 1; c <= 16; c++) {
+    for (const c of CLASS_ID_LIST) {
       const cap = classMap.get(c);
       caps.push(cap ? String(cap) : '-');
     }
@@ -10298,7 +9880,7 @@ export async function getSkillOverview(): Promise<string> {
   lines.push('| Class | Total Skills | Avg Cap |');
   lines.push('|-------|-------------|---------|');
 
-  for (let c = 1; c <= 16; c++) {
+  for (const c of CLASS_ID_LIST) {
     let totalSkills = 0;
     let totalCap = 0;
     for (const [, classMap] of sortedSkills) {
@@ -10332,7 +9914,7 @@ export async function getSpellGrowthCurve(className: string): Promise<string> {
 
   for (const [, spell] of spells) {
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
-    const classLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]);
+    const classLevel = getSpellClassLevel(spell.fields, classId);
     if (isNaN(classLevel) || classLevel > 254 || classLevel <= 0) continue;
 
     spellsByLevel.set(classLevel, (spellsByLevel.get(classLevel) || 0) + 1);
@@ -10521,17 +10103,17 @@ export async function getClassComparisonMatrix(): Promise<string> {
     hasPet: boolean;
   }[] = [];
 
-  for (let classId = 1; classId <= 16; classId++) {
+  for (const classId of CLASS_ID_LIST) {
     const classIndex = classId - 1;
     let spellCount = 0;
     let beneficial = 0;
     // Known permanent pet classes
-    const PET_CLASS_IDS = new Set([5, 10, 11, 13, 14, 15]); // SK, SHA, NEC, MAG, ENC, BST
+    const PET_CLASS_IDS = classIdsWithTag('role:pet'); // SK, SHA, NEC, MAG, ENC, BST
     const hasPet = PET_CLASS_IDS.has(classId);
 
     if (spells) {
       for (const [, spell] of spells) {
-        const classLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]);
+        const classLevel = getSpellClassLevel(spell.fields, classId);
         if (isNaN(classLevel) || classLevel > 254 || classLevel <= 0) continue;
         spellCount++;
         if (spell.fields[SF.BENEFICIAL] === '1') beneficial++;
@@ -10542,7 +10124,7 @@ export async function getClassComparisonMatrix(): Promise<string> {
     if (skillCaps) {
       const caps = new Set<number>();
       for (const entry of skillCaps) {
-        if (entry.classId === classId && entry.level === 125 && entry.cap > 0) caps.add(entry.skillId);
+        if (entry.classId === classId && entry.level === MAX_GAME_LEVEL && entry.cap > 0) caps.add(entry.skillId);
       }
       skillCount = caps.size;
     }
@@ -10550,7 +10132,7 @@ export async function getClassComparisonMatrix(): Promise<string> {
     let maxHP = 0;
     let maxMana = 0;
     if (baseStats) {
-      const entry = baseStats.find(e => e.classId === classId && e.level === 125);
+      const entry = baseStats.find(e => e.classId === classId && e.level === MAX_GAME_LEVEL);
       if (entry) {
         maxHP = entry.hp;
         maxMana = entry.mana;
@@ -10590,7 +10172,7 @@ export async function getClassComparisonMatrix(): Promise<string> {
   lines.push(`**Most detrimental:** ${byBeneficial[byBeneficial.length - 1].name} (${100 - byBeneficial[byBeneficial.length - 1].beneficialPct}% detrimental)`);
 
   const byHP = [...classData].sort((a, b) => b.maxHP - a.maxHP);
-  lines.push(`**Highest base HP (125):** ${byHP[0].name} (${byHP[0].maxHP.toLocaleString()})`);
+  lines.push(`**Highest base HP (${MAX_GAME_LEVEL}):** ${byHP[0].name} (${byHP[0].maxHP.toLocaleString()})`);
 
   const petClasses = classData.filter(c => c.hasPet).map(c => c.name);
   if (petClasses.length > 0) {
@@ -10683,7 +10265,7 @@ export async function searchSpellsByEndurance(className: string, maxEndurance?: 
   const matches: { name: string; level: number; endurance: number; category: string; beneficial: boolean; castTime: number; recastTime: number }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const endurance = parseInt(spell.fields[SF.ENDURANCE]) || 0;
@@ -10765,11 +10347,11 @@ export async function getACMitigationComparison(level?: number): Promise<string>
   await loadACMitigation();
   if (!acMitigation || acMitigation.length === 0) return 'AC mitigation data not available.';
 
-  const targetLevel = level ?? 125;
+  const targetLevel = level ?? MAX_GAME_LEVEL;
 
   const classEntries: { classId: number; name: string; acCap: number; multiplier: number }[] = [];
 
-  for (let classId = 1; classId <= 16; classId++) {
+  for (const classId of CLASS_ID_LIST) {
     const entry = acMitigation.find(e => e.classId === classId && e.level === targetLevel);
     if (entry) {
       classEntries.push({
@@ -10782,7 +10364,7 @@ export async function getACMitigationComparison(level?: number): Promise<string>
   }
 
   if (classEntries.length === 0) {
-    return `No AC mitigation data found for level ${targetLevel}. Try a different level (1-125).`;
+    return `No AC mitigation data found for level ${targetLevel}. Try a different level (1-${MAX_GAME_LEVEL}).`;
   }
 
   // Sort by AC cap descending
@@ -11140,7 +10722,7 @@ export async function getSpellResistOverview(className?: string): Promise<string
   for (const spell of spells.values()) {
     if (classId) {
       const classIndex = classId - 1;
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+      const level = getSpellClassLevel(spell.fields, classId) || 255;
       if (level <= 0 || level >= 255) continue;
     }
 
@@ -11214,7 +10796,7 @@ export async function getSpellTargetOverview(className?: string): Promise<string
   for (const spell of spells.values()) {
     if (classId) {
       const classIndex = classId - 1;
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+      const level = getSpellClassLevel(spell.fields, classId) || 255;
       if (level <= 0 || level >= 255) continue;
     }
 
@@ -11440,7 +11022,7 @@ export async function getSpellTimerOverview(className: string): Promise<string> 
   const timerGroups = new Map<number, { name: string; level: number; recast: number; category: string }[]>();
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const timerId = parseInt(spell.fields[SF.TIMER_ID]) || 0;
@@ -11529,7 +11111,7 @@ export async function getSpellCategoryBreakdown(className: string): Promise<stri
   const categories = new Map<string, { count: number; beneficial: number; detrimental: number; minLevel: number; maxLevel: number }>();
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const categoryId = parseInt(spell.fields[SF.CATEGORY]) || 0;
@@ -11595,8 +11177,8 @@ export async function getSharedSpellsOverview(): Promise<string> {
 
   for (const spell of spells.values()) {
     const classes: string[] = [];
-    for (let classId = 1; classId <= 16; classId++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]) || 255;
+    for (const classId of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, classId) || 255;
       if (level > 0 && level < 255) {
         classes.push(CLASS_SHORT[classId]);
       }
@@ -11618,7 +11200,7 @@ export async function getSharedSpellsOverview(): Promise<string> {
   lines.push('| Classes | Spell Count |');
   lines.push('|---------|-------------|');
 
-  for (let n = 16; n >= 2; n--) {
+  for (let n = CLASS_ID_LIST.length; n >= 2; n--) {
     const count = distribution.get(n) || 0;
     if (count > 0) {
       lines.push(`| ${n} classes | ${count.toLocaleString()} |`);
@@ -11629,8 +11211,8 @@ export async function getSharedSpellsOverview(): Promise<string> {
   let singleClass = 0;
   for (const spell of spells.values()) {
     let count = 0;
-    for (let classId = 1; classId <= 16; classId++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]) || 255;
+    for (const classId of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, classId) || 255;
       if (level > 0 && level < 255) count++;
     }
     if (count === 1) singleClass++;
@@ -11638,12 +11220,13 @@ export async function getSharedSpellsOverview(): Promise<string> {
   lines.push(`| 1 class (exclusive) | ${singleClass.toLocaleString()} |`);
 
   // Most widely shared spells (available to 10+ classes)
+  const widelySharedThreshold = Math.max(2, Math.ceil(CLASS_ID_LIST.length * 0.625));
   const widelyShared = spellClassCounts
-    .filter(s => s.classCount >= 10)
+    .filter(s => s.classCount >= widelySharedThreshold)
     .sort((a, b) => b.classCount - a.classCount || a.name.localeCompare(b.name));
 
   if (widelyShared.length > 0) {
-    lines.push('', `## Most Widely Shared Spells (10+ classes, showing top 30)`, '');
+    lines.push('', `## Most Widely Shared Spells (${widelySharedThreshold}+ classes, showing top 30)`, '');
     lines.push('| Spell | Classes | Available To |');
     lines.push('|-------|---------|--------------|');
     for (const s of widelyShared.slice(0, 30)) {
@@ -11659,18 +11242,18 @@ export async function getSharedSpellsOverview(): Promise<string> {
   lines.push('| Class | Total Spells | Exclusive | Shared |');
   lines.push('|-------|-------------|-----------|--------|');
 
-  for (let classId = 1; classId <= 16; classId++) {
+  for (const classId of CLASS_ID_LIST) {
     const classIndex = classId - 1;
     let total = 0;
     let exclusive = 0;
     for (const spell of spells.values()) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+      const level = getSpellClassLevel(spell.fields, classId) || 255;
       if (level <= 0 || level >= 255) continue;
       total++;
       let otherCount = 0;
-      for (let otherId = 1; otherId <= 16; otherId++) {
+      for (const otherId of CLASS_ID_LIST) {
         if (otherId === classId) continue;
-        const otherLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + otherId - 1]) || 255;
+        const otherLevel = getSpellClassLevel(spell.fields, otherId) || 255;
         if (otherLevel > 0 && otherLevel < 255) otherCount++;
       }
       if (otherCount === 0) exclusive++;
@@ -11723,7 +11306,7 @@ export async function getSpellDurationOverview(className?: string): Promise<stri
 
   for (const spell of spells.values()) {
     if (classId) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]) || 255;
+      const level = getSpellClassLevel(spell.fields, classId) || 255;
       if (level <= 0 || level >= 255) continue;
     }
     totalSpells++;
@@ -11791,7 +11374,7 @@ export async function getResistTypeComparison(): Promise<string> {
 
   // Build a matrix: class x resist type -> detrimental spell count
   const matrix: Record<number, Record<number, number>> = {};
-  for (let classId = 1; classId <= 16; classId++) {
+  for (const classId of CLASS_ID_LIST) {
     matrix[classId] = {};
   }
 
@@ -11801,8 +11384,8 @@ export async function getResistTypeComparison(): Promise<string> {
     const resistType = parseInt(spell.fields[SF.RESIST_TYPE]) || 0;
     if (resistType === 0) continue; // Skip unresistable
 
-    for (let classId = 1; classId <= 16; classId++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]) || 255;
+    for (const classId of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, classId) || 255;
       if (level <= 0 || level >= 255) continue;
       matrix[classId][resistType] = (matrix[classId][resistType] || 0) + 1;
     }
@@ -11825,7 +11408,7 @@ export async function getResistTypeComparison(): Promise<string> {
   lines.push(header.join(' | '));
   lines.push(sep.join(' | '));
 
-  for (let classId = 1; classId <= 16; classId++) {
+  for (const classId of CLASS_ID_LIST) {
     const cells = [CLASS_SHORT[classId]];
     let total = 0;
     for (const rt of sortedResists) {
@@ -11840,7 +11423,7 @@ export async function getResistTypeComparison(): Promise<string> {
   // Find dominant resist type per class
   lines.push('', '## Dominant Resist Type by Class', '');
 
-  for (let classId = 1; classId <= 16; classId++) {
+  for (const classId of CLASS_ID_LIST) {
     let maxType = 0;
     let maxCount = 0;
     for (const [rt, count] of Object.entries(matrix[classId])) {
@@ -11981,7 +11564,7 @@ export async function getFactionModifierOverview(): Promise<string> {
   for (const [id, name] of factionModifierNames) {
     if (name.startsWith('Race:') || (id >= 51 && id <= 200 && !name.startsWith('Class:'))) {
       raceModifiers.push([id, name]);
-    } else if (name.startsWith('Class:') || (id >= 1 && id <= 16)) {
+    } else if (name.startsWith('Class:') || Object.values(CLASS_TO_FACTION_MODIFIER).includes(id)) {
       classModifiers.push([id, name]);
     } else if (name.startsWith('Deity:') || name.includes('Deity')) {
       deityModifiers.push([id, name]);
@@ -12321,14 +11904,13 @@ export async function getSpellLevelDistribution(className: string): Promise<stri
     return `Unknown class "${className}". Valid classes: ${validClasses}`;
   }
   const cid = parseInt(classId);
-  const fieldIdx = SF.CLASS_LEVEL_START + cid - 1;
 
   // Collect spells by level
   const byLevel: Record<number, { name: string; id: number; beneficial: boolean; category: string }[]> = {};
   let totalSpells = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[fieldIdx]) || 255;
+    const level = getSpellClassLevel(spell.fields, cid) || 255;
     if (level <= 0 || level >= 255) continue;
 
     totalSpells++;
@@ -12348,11 +11930,10 @@ export async function getSpellLevelDistribution(className: string): Promise<stri
 
   // Distribution by level bracket
   lines.push('', '## Spells by Level Bracket', '');
-  const brackets: [string, number, number][] = [
-    ['1-10', 1, 10], ['11-20', 11, 20], ['21-30', 21, 30], ['31-40', 31, 40],
-    ['41-50', 41, 50], ['51-60', 51, 60], ['61-70', 61, 70], ['71-80', 71, 80],
-    ['81-90', 81, 90], ['91-100', 91, 100], ['101-110', 101, 110], ['111-125', 111, 125],
-  ];
+  const brackets: [string, number, number][] = configuredBrackets([
+    [1, 10], [11, 20], [21, 30], [31, 40], [41, 50], [51, 60],
+    [61, 70], [71, 80], [81, 90], [91, 100], [101, 110], [111, Number.MAX_SAFE_INTEGER],
+  ]).map(([minimum, maximum]) => [`${minimum}-${maximum}`, minimum, maximum]);
   for (const [label, min, max] of brackets) {
     let count = 0;
     let beneficialCount = 0;
@@ -12435,7 +12016,7 @@ export async function getSpellCastTimeAnalysis(className?: string): Promise<stri
 
   for (const spell of spells.values()) {
     if (classFilter) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classFilter - 1]) || 255;
+      const level = getSpellClassLevel(spell.fields, classFilter) || 255;
       if (level <= 0 || level >= 255) continue;
     }
 
@@ -12543,7 +12124,7 @@ export async function getSpellCastTimeAnalysis(className?: string): Promise<stri
   const byCast = [...spells.values()]
     .filter(s => {
       if (!classFilter) return true;
-      const level = parseInt(s.fields[SF.CLASS_LEVEL_START + classFilter - 1]) || 255;
+      const level = getSpellClassLevel(s.fields, classFilter) || 255;
       return level > 0 && level < 255;
     })
     .sort((a, b) => (parseInt(b.fields[SF.CAST_TIME]) || 0) - (parseInt(a.fields[SF.CAST_TIME]) || 0))
@@ -12558,7 +12139,7 @@ export async function getSpellCastTimeAnalysis(className?: string): Promise<stri
   const byRecast = [...spells.values()]
     .filter(s => {
       if (!classFilter) return true;
-      const level = parseInt(s.fields[SF.CLASS_LEVEL_START + classFilter - 1]) || 255;
+      const level = getSpellClassLevel(s.fields, classFilter) || 255;
       return level > 0 && level < 255;
     })
     .sort((a, b) => (parseInt(b.fields[SF.RECAST_TIME]) || 0) - (parseInt(a.fields[SF.RECAST_TIME]) || 0))
@@ -12603,7 +12184,7 @@ export async function getSpellManaCostOverview(className?: string): Promise<stri
 
   for (const spell of spells.values()) {
     if (classFilter) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classFilter - 1]) || 255;
+      const level = getSpellClassLevel(spell.fields, classFilter) || 255;
       if (level <= 0 || level >= 255) continue;
     }
 
@@ -12637,7 +12218,7 @@ export async function getSpellManaCostOverview(className?: string): Promise<stri
 
     // Mana by level bracket
     if (classFilter) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classFilter - 1]) || 0;
+      const level = getSpellClassLevel(spell.fields, classFilter) || 0;
       const bracket = Math.floor((level - 1) / 10) * 10 + 1;
       if (!manaByLevel[bracket]) manaByLevel[bracket] = [];
       manaByLevel[bracket].push(mana);
@@ -12689,7 +12270,7 @@ export async function getSpellManaCostOverview(className?: string): Promise<stri
     const byMana = [...spells.values()]
       .filter(s => {
         if (!classFilter) return true;
-        const level = parseInt(s.fields[SF.CLASS_LEVEL_START + classFilter - 1]) || 255;
+        const level = getSpellClassLevel(s.fields, classFilter) || 255;
         return level > 0 && level < 255;
       })
       .filter(s => (parseInt(s.fields[SF.MANA]) || 0) > 0)
@@ -12732,7 +12313,7 @@ export async function getSpellSubcategoryOverview(className?: string): Promise<s
 
   for (const spell of spells.values()) {
     if (classFilter) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classFilter - 1]) || 255;
+      const level = getSpellClassLevel(spell.fields, classFilter) || 255;
       if (level <= 0 || level >= 255) continue;
     }
 
@@ -12811,7 +12392,6 @@ export async function getClassUniqueSpellAnalysis(className: string): Promise<st
     return `Unknown class "${className}". Valid classes: ${validClasses}`;
   }
   const cid = parseInt(classId);
-  const fieldIdx = SF.CLASS_LEVEL_START + cid - 1;
 
   // Find spells exclusive to this class
   const exclusiveSpells: { name: string; id: number; level: number; category: string; beneficial: boolean }[] = [];
@@ -12819,15 +12399,15 @@ export async function getClassUniqueSpellAnalysis(className: string): Promise<st
   let totalClassSpells = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[fieldIdx]) || 255;
+    const level = getSpellClassLevel(spell.fields, cid) || 255;
     if (level <= 0 || level >= 255) continue;
     totalClassSpells++;
 
     // Check how many other classes can use this spell
     let otherClassCount = 0;
-    for (let i = 1; i <= 16; i++) {
+    for (const i of CLASS_ID_LIST) {
       if (i === cid) continue;
-      const otherLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + i - 1]) || 255;
+      const otherLevel = getSpellClassLevel(spell.fields, i) || 255;
       if (otherLevel > 0 && otherLevel < 255) otherClassCount++;
     }
 
@@ -12924,8 +12504,8 @@ export async function getTeleportSpellOverview(): Promise<string> {
 
     // Find which classes can use this spell
     const classes: string[] = [];
-    for (let i = 1; i <= 16; i++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + i - 1]) || 255;
+    for (const i of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, i) || 255;
       if (level > 0 && level < 255) classes.push(CLASS_SHORT[i]);
     }
 
@@ -13212,8 +12792,8 @@ export async function getSpellStackingOverview(): Promise<string> {
       const spell = spells?.get(spellId);
       if (spell) {
         if (!groupClassCoverage[entry.stackingGroup]) groupClassCoverage[entry.stackingGroup] = new Set();
-        for (let i = 1; i <= 16; i++) {
-          const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + i - 1]) || 255;
+        for (const i of CLASS_ID_LIST) {
+          const level = getSpellClassLevel(spell.fields, i) || 255;
           if (level > 0 && level < 255) groupClassCoverage[entry.stackingGroup].add(i);
         }
       }
@@ -13323,7 +12903,7 @@ export async function getSpellAEAnalysis(className?: string): Promise<string> {
 
   for (const spell of spells.values()) {
     if (classFilter) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classFilter - 1]) || 255;
+      const level = getSpellClassLevel(spell.fields, classFilter) || 255;
       if (level <= 0 || level >= 255) continue;
     }
     totalSpells++;
@@ -13543,7 +13123,7 @@ export async function getSpellPushbackOverview(className?: string): Promise<stri
 
   for (const spell of spells.values()) {
     if (classId) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]);
+      const level = getSpellClassLevel(spell.fields, classId);
       if (isNaN(level) || level < 1 || level > 254) continue;
     }
     totalSpells++;
@@ -13644,10 +13224,10 @@ export async function getSpellPushbackOverview(className?: string): Promise<stri
     lines.push('| Class | Pushback | Pushup | Both | Total |');
     lines.push('|-------|----------|--------|------|-------|');
 
-    for (let cid = 1; cid <= 16; cid++) {
+    for (const cid of CLASS_ID_LIST) {
       let pb = 0, pu = 0, both = 0, total = 0;
       for (const spell of spells.values()) {
-        const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]);
+        const level = getSpellClassLevel(spell.fields, cid);
         if (isNaN(level) || level < 1 || level > 254) continue;
         const pushBack = parseFloat(spell.fields[SF.PUSH_BACK]) || 0;
         const pushUp = parseFloat(spell.fields[SF.PUSH_UP]) || 0;
@@ -14164,12 +13744,12 @@ export async function getSpellRecourseOverview(): Promise<string> {
   lines.push('', '## Recourse Spells by Class', '');
   lines.push('| Class | Recourse Spells |');
   lines.push('|-------|----------------|');
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     let count = 0;
     for (const spell of recourseSpells) {
       const s = spells.get(spell.id);
       if (!s) continue;
-      const level = parseInt(s.fields[SF.CLASS_LEVEL_START + cid - 1]);
+      const level = getSpellClassLevel(s.fields, cid);
       if (!isNaN(level) && level >= 1 && level <= 254) count++;
     }
     if (count > 0) {
@@ -14888,14 +14468,14 @@ export async function getClassSpellDiversityIndex(): Promise<string> {
     benCount: number; detCount: number;
   }[] = [];
 
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const distinctSPAs = new Set<number>();
     let totalSpells = 0;
     let benCount = 0;
     let detCount = 0;
 
     for (const spell of spells.values()) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]);
+      const level = getSpellClassLevel(spell.fields, cid);
       if (isNaN(level) || level < 1 || level > 254) continue;
       if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
       totalSpells++;
@@ -14974,13 +14554,13 @@ export async function getClassSpellDiversityIndex(): Promise<string> {
     }
   }
 
-  // Universal effects (available to ALL classes)
+  // Universal effects (available to every active class in the selected profile)
   const universalSPAs: number[] = [];
   for (const [spa, classes] of spaToClasses) {
-    if (classes.size === 16) universalSPAs.push(spa);
+    if (classes.size === CLASS_ID_LIST.length) universalSPAs.push(spa);
   }
 
-  lines.push('', `## Universal Effects (Available to All 16 Classes): ${universalSPAs.length}`, '');
+  lines.push('', `## Universal Effects (Available to All ${CLASS_ID_LIST.length} Active Classes): ${universalSPAs.length}`, '');
   const sortedUniversal = universalSPAs.sort((a, b) => a - b);
   for (const spa of sortedUniversal.slice(0, 30)) {
     lines.push(`- ${SPA_NAMES[spa] || `SPA ${spa}`} (${spa})`);
@@ -15225,7 +14805,7 @@ export async function getSpellProgressionAnalysis(className: string): Promise<st
   const spaFirstSeen = new Map<number, number>(); // spa -> first level seen
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]);
+    const level = getSpellClassLevel(spell.fields, classId);
     if (isNaN(level) || level < 1 || level > 254) continue;
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
 
@@ -15271,20 +14851,10 @@ export async function getSpellProgressionAnalysis(className: string): Promise<st
   lines.push(`- **Distinct effect types gained:** ${distinctSPAs}`);
 
   // Spells per level bracket
-  const brackets = [
-    { label: '1-10', min: 1, max: 10 },
-    { label: '11-20', min: 11, max: 20 },
-    { label: '21-30', min: 21, max: 30 },
-    { label: '31-40', min: 31, max: 40 },
-    { label: '41-50', min: 41, max: 50 },
-    { label: '51-60', min: 51, max: 60 },
-    { label: '61-70', min: 61, max: 70 },
-    { label: '71-80', min: 71, max: 80 },
-    { label: '81-90', min: 81, max: 90 },
-    { label: '91-100', min: 91, max: 100 },
-    { label: '101-110', min: 101, max: 110 },
-    { label: '111+', min: 111, max: 999 },
-  ];
+  const brackets = configuredBrackets([
+    [1, 10], [11, 20], [21, 30], [31, 40], [41, 50], [51, 60], [61, 70],
+    [71, 80], [81, 90], [91, 100], [101, 110], [111, Number.MAX_SAFE_INTEGER],
+  ]).map(([min, max]) => ({ label: `${min}-${max}`, min, max }));
 
   lines.push('', '## Spell Gain by Level Bracket', '');
   lines.push('| Bracket | New Spells | New Effects | Ben/Det |');
@@ -15375,8 +14945,8 @@ export async function getTeleportNetworkAnalysis(): Promise<string> {
 
     const classes = new Set<string>();
     let minLevel = 255;
-    for (let i = 1; i <= 16; i++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + i - 1]) || 255;
+    for (const i of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, i) || 255;
       if (level > 0 && level < 255) {
         classes.add(CLASS_SHORT[i]);
         if (level < minLevel) minLevel = level;
@@ -15445,10 +15015,10 @@ export async function getTeleportNetworkAnalysis(): Promise<string> {
     lines.push('| Level Range | Zones With Teleport | Total Zones | Coverage % |');
     lines.push('|-------------|--------------------:|------------:|-----------:|');
 
-    const brackets = [
+    const brackets = configuredBrackets([
       [1, 10], [11, 20], [21, 30], [31, 40], [41, 50],
-      [51, 60], [61, 70], [71, 80], [81, 90], [91, 100], [101, 125]
-    ];
+      [51, 60], [61, 70], [71, 80], [81, 90], [91, 100], [101, Number.MAX_SAFE_INTEGER]
+    ]);
 
     // Find teleport zone names that match actual zone names
     const teleportZoneNames = new Set([...destMap.keys()].map(z => z.toLowerCase()));
@@ -15675,7 +15245,7 @@ export async function getClassPowerMilestoneTimeline(className: string): Promise
   const categoriesSeenByLevel = new Map<number, Set<number>>();
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]);
+    const level = getSpellClassLevel(spell.fields, classId);
     if (isNaN(level) || level < 1 || level > 254) continue;
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
 
@@ -15751,12 +15321,12 @@ export async function getClassPowerMilestoneTimeline(className: string): Promise
   }
 
   // Build level brackets timeline
-  const brackets = [
+  const brackets = configuredBrackets([
     [1, 5], [6, 10], [11, 15], [16, 20], [21, 25], [26, 30],
     [31, 35], [36, 40], [41, 45], [46, 50], [51, 55], [56, 60],
     [61, 65], [66, 70], [71, 75], [76, 80], [81, 85], [86, 90],
-    [91, 95], [96, 100], [101, 105], [106, 110], [111, 115], [116, 120], [121, 125]
-  ];
+    [91, 95], [96, 100], [101, 105], [106, 110], [111, 115], [116, 120], [121, Number.MAX_SAFE_INTEGER]
+  ]);
 
   lines.push('## Power Progression by Level Bracket', '');
   lines.push('| Bracket | Spells | New Categories | Skills Unlocked | HP | Mana | Endurance |');
@@ -15831,7 +15401,7 @@ export async function getClassPowerMilestoneTimeline(className: string): Promise
     lines.push('', '## Stat Growth Curve', '');
     lines.push('| Level | HP | Mana | Endurance | HP Regen | Mana Regen |');
     lines.push('|------:|---:|-----:|----------:|---------:|-----------:|');
-    const milestones = [1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 125];
+    const milestones = configuredMilestones([1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
     for (const lvl of milestones) {
       const s = statsAtLevel.get(lvl);
       if (s) {
@@ -15859,11 +15429,11 @@ export async function getResistTypeByLevelAnalysis(): Promise<string> {
   };
 
   // For each level bracket, count detrimental spells by resist type
-  const brackets = [
+  const brackets = configuredBrackets([
     [1, 10], [11, 20], [21, 30], [31, 40], [41, 50],
     [51, 60], [61, 70], [71, 80], [81, 90], [91, 100],
-    [101, 110], [111, 120], [121, 125]
-  ];
+    [101, 110], [111, 120], [121, Number.MAX_SAFE_INTEGER]
+  ]);
 
   const bracketData: { range: string; counts: Record<number, number>; total: number }[] = [];
   const overallCounts: Record<number, number> = {};
@@ -15878,8 +15448,8 @@ export async function getResistTypeByLevelAnalysis(): Promise<string> {
 
       // Find minimum class level for this spell
       let minLevel = 255;
-      for (let i = 1; i <= 16; i++) {
-        const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + i - 1]) || 255;
+      for (const i of CLASS_ID_LIST) {
+        const level = getSpellClassLevel(spell.fields, i) || 255;
         if (level > 0 && level < minLevel) minLevel = level;
       }
       if (minLevel < lo || minLevel > hi) continue;
@@ -15977,11 +15547,11 @@ export async function getClassRoleAnalysis(): Promise<string> {
   lines.push('*Each class classified by role based on spell effect distribution and base stat profile.*', '');
 
   // Define role indicators by SPA
-  const HEAL_SPAS = new Set([0, 147]); // HP, Complete Heal
-  const TANK_SPAS = new Set([1, 55, 69, 162, 172]); // AC, Absorb Damage, Max HP, Hate, Spell Shield
-  const DPS_SPAS = new Set([0, 79, 85, 119, 330, 374, 413]); // HP (det), Spell Proc, Melee Proc, Crit, NukeDmg
-  const CC_SPAS = new Set([21, 22, 23, 31, 74]); // Stun, Charm, Fear, Snare, Mesmerize
-  const UTILITY_SPAS = new Set([3, 26, 57, 59, 106, 123]); // Movement, Gate, Levitate, Invis, Rez, Summon
+  const HEAL_SPAS = spaIdsWithSemantic('role:heal'); // HP, Complete Heal
+  const TANK_SPAS = spaIdsWithSemantic('role:tank'); // AC, Absorb Damage, Max HP, Hate, Spell Shield
+  const DPS_SPAS = spaIdsWithSemantic('role:dps'); // HP (det), Spell Proc, Melee Proc, Crit, NukeDmg
+  const CC_SPAS = spaIdsWithSemantic('role:control'); // Stun, Charm, Fear, Snare, Mesmerize
+  const UTILITY_SPAS = spaIdsWithSemantic('role:utility'); // Movement, Gate, Levitate, Invis, Rez, Summon
 
   interface ClassRoleProfile {
     classId: number;
@@ -16002,12 +15572,12 @@ export async function getClassRoleAnalysis(): Promise<string> {
 
   const profiles: ClassRoleProfile[] = [];
 
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     let healSpells = 0, tankSpells = 0, dpsSpells = 0, ccSpells = 0, utilitySpells = 0;
     let totalSpells = 0, beneficial = 0;
 
     for (const spell of spells.values()) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
       if (level < 1 || level > 254) continue;
       if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
 
@@ -16040,10 +15610,10 @@ export async function getClassRoleAnalysis(): Promise<string> {
       }
     }
 
-    // Get base stats at level 100
+    // Use a reference level that exists in the selected profile.
     let hp = 0, mana = 0, endurance = 0;
     if (baseStats) {
-      const stat = baseStats.find(s => s.classId === cid && s.level === 100);
+      const stat = baseStats.find(s => s.classId === cid && s.level === PROFILE_REFERENCE_LEVEL);
       if (stat) { hp = stat.hp; mana = stat.mana; endurance = stat.endurance; }
     }
 
@@ -16073,7 +15643,7 @@ export async function getClassRoleAnalysis(): Promise<string> {
 
   // Stat profiles
   if (baseStats && baseStats.length > 0) {
-    lines.push('', '## Base Stat Profiles at Level 100', '');
+    lines.push('', `## Base Stat Profiles at Level ${PROFILE_REFERENCE_LEVEL}`, '');
     lines.push('| Class | HP | Mana | Endurance | HP/Mana Ratio | Archetype |');
     lines.push('|-------|---:|-----:|----------:|--------------:|-----------|');
     for (const p of profiles) {
@@ -16132,11 +15702,11 @@ export async function getSpellCostEfficiencyAnalysis(className: string): Promise
   }
 
   // Collect spells by level with mana costs
-  const brackets = [
+  const brackets = configuredBrackets([
     [1, 10], [11, 20], [21, 30], [31, 40], [41, 50],
     [51, 60], [61, 70], [71, 80], [81, 90], [91, 100],
-    [101, 110], [111, 120], [121, 125]
-  ];
+    [101, 110], [111, 120], [121, Number.MAX_SAFE_INTEGER]
+  ]);
 
   interface BracketStats {
     range: string;
@@ -16166,7 +15736,7 @@ export async function getSpellCostEfficiencyAnalysis(className: string): Promise
     let mostExpensiveCost = 0;
 
     for (const spell of spells.values()) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]) || 255;
+      const level = getSpellClassLevel(spell.fields, classId) || 255;
       if (level < lo || level > hi) continue;
       if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
 
@@ -16368,10 +15938,10 @@ export async function getSpellTargetTypeMatrix(): Promise<string> {
   // For each class, count spells by target type, split by beneficial/detrimental
   const classTargets: Record<number, Record<number, { ben: number; det: number }>> = {};
 
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     classTargets[cid] = {};
     for (const spell of spells.values()) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
       if (level < 1 || level > 254) continue;
       if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
 
@@ -16398,7 +15968,7 @@ export async function getSpellTargetTypeMatrix(): Promise<string> {
   lines.push('| ' + header.join(' | ') + ' |');
   lines.push('|' + header.map(() => '---').join('|') + '|');
 
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const cells = [CLASS_SHORT[cid]];
     for (const tt of sortedTargets) {
       const data = classTargets[cid][tt];
@@ -16415,14 +15985,14 @@ export async function getSpellTargetTypeMatrix(): Promise<string> {
   const targetAverages: Record<number, number> = {};
   for (const tt of sortedTargets) {
     let sum = 0;
-    for (let cid = 1; cid <= 16; cid++) {
+    for (const cid of CLASS_ID_LIST) {
       const data = classTargets[cid][tt];
       sum += data ? data.ben + data.det : 0;
     }
     targetAverages[tt] = sum / 16;
   }
 
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const specializations: { target: string; count: number; avg: number }[] = [];
     for (const tt of sortedTargets) {
       const data = classTargets[cid][tt];
@@ -16442,7 +16012,7 @@ export async function getSpellTargetTypeMatrix(): Promise<string> {
   lines.push('', '## Self vs Group vs Single vs AE', '');
   lines.push('| Class | Self | Single | Group | PB AE | Targeted AE | Other |');
   lines.push('|-------|-----:|-------:|------:|------:|------------:|------:|');
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const self = classTargets[cid][6] || { ben: 0, det: 0 };
     const single = classTargets[cid][5] || { ben: 0, det: 0 };
     const group1 = classTargets[cid][3] || { ben: 0, det: 0 };
@@ -16474,7 +16044,7 @@ export async function getLevelContentGuide(level: number): Promise<string> {
   await loadAchievements();
   if (!zones || zones.size === 0) return 'Zone data not available.';
 
-  if (level < 1 || level > 125) return 'Level must be between 1 and 125.';
+  if (level < 1 || level > MAX_GAME_LEVEL) return `Level must be between 1 and ${MAX_GAME_LEVEL}.`;
 
   const lines = [`# Content Guide for Level ${level}`, ''];
   lines.push(`*All available content at level ${level} — zones, spells, and achievements.*`, '');
@@ -16504,8 +16074,8 @@ export async function getLevelContentGuide(level: number): Promise<string> {
     for (const spell of spells.values()) {
       if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
 
-      for (let cid = 1; cid <= 16; cid++) {
-        const spellLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+      for (const cid of CLASS_ID_LIST) {
+        const spellLevel = getSpellClassLevel(spell.fields, cid) || 255;
         if (spellLevel === level) {
           const cls = CLASS_SHORT[cid];
           if (!classSpells[cls]) classSpells[cls] = [];
@@ -16531,7 +16101,7 @@ export async function getLevelContentGuide(level: number): Promise<string> {
   // Nearby level content summary
   const range = 5;
   const lo = Math.max(1, level - range);
-  const hi = Math.min(125, level + range);
+  const hi = Math.min(MAX_GAME_LEVEL, level + range);
 
   if (spells) {
     lines.push('', `## Spell Activity Near Level ${level} (${lo}-${hi})`, '');
@@ -16540,8 +16110,8 @@ export async function getLevelContentGuide(level: number): Promise<string> {
 
     for (const spell of spells.values()) {
       if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
-      for (let cid = 1; cid <= 16; cid++) {
-        const sl = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+      for (const cid of CLASS_ID_LIST) {
+        const sl = getSpellClassLevel(spell.fields, cid) || 255;
         if (sl >= lo && sl <= hi) {
           levelCounts.set(sl, (levelCounts.get(sl) || 0) + 1);
         }
@@ -16583,8 +16153,8 @@ export async function getSpellScalingAnalysis(spellName: string): Promise<string
     // Find the lowest class level
     let minLevel = 255;
     let minClassId = 0;
-    for (let i = 1; i <= 16; i++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + i - 1]) || 255;
+    for (const i of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, i) || 255;
       if (level > 0 && level < minLevel) { minLevel = level; minClassId = i; }
     }
 
@@ -16703,16 +16273,10 @@ export async function getRaceDeityOptimizer(): Promise<string> {
   }
 
   // Map race modifier IDs to race names
-  const raceModMap: { modId: number; name: string }[] = [
-    { modId: 51, name: 'Human' }, { modId: 52, name: 'Barbarian' },
-    { modId: 53, name: 'Erudite' }, { modId: 54, name: 'Wood Elf' },
-    { modId: 55, name: 'High Elf' }, { modId: 56, name: 'Dark Elf' },
-    { modId: 57, name: 'Half Elf' }, { modId: 58, name: 'Dwarf' },
-    { modId: 59, name: 'Troll' }, { modId: 60, name: 'Ogre' },
-    { modId: 61, name: 'Halfling' }, { modId: 62, name: 'Gnome' },
-    { modId: 178, name: 'Iksar' }, { modId: 180, name: 'Vah Shir' },
-    { modId: 661, name: 'Froglok' }, { modId: 1106, name: 'Drakkin' }
-  ];
+  const raceModMap: { modId: number; name: string }[] = Object.values(RACE_IDS).flatMap(name => {
+    const modId = RACE_TO_FACTION_MODIFIER[name.toLowerCase()];
+    return modId === undefined ? [] : [{ modId, name }];
+  });
 
   // For each race-deity combo, calculate net faction impact
   lines.push('## Best Deity by Race', '');
@@ -16781,15 +16345,15 @@ export async function getClassComparisonRadar(): Promise<string> {
   if (!spells || spells.size === 0) return 'Spell data not available.';
 
   const lines = ['# Class Comparison Radar', ''];
-  lines.push('*All 16 classes compared across 8 dimensions — normalized scores (0-100).*', '');
+  lines.push(`*All ${CLASS_ID_LIST.length} classes compared across 8 dimensions — normalized scores (0-100).*`, '');
 
-  const HEAL_SPAS = new Set([0, 147]);
-  const TANK_SPAS = new Set([1, 55, 69, 162, 172]);
-  const NUKE_SPAS = new Set([0, 79, 85, 119, 374, 413]);
-  const CC_SPAS = new Set([21, 22, 23, 31, 74]);
-  const UTIL_SPAS = new Set([3, 26, 57, 59, 106, 123]);
-  const PET_SPAS = new Set([33, 131, 167, 168]);
-  const MOBILITY_SPAS = new Set([3, 26, 57]);
+  const HEAL_SPAS = spaIdsWithSemantic('role:heal');
+  const TANK_SPAS = spaIdsWithSemantic('role:tank');
+  const NUKE_SPAS = spaIdsWithSemantic('role:nuke');
+  const CC_SPAS = spaIdsWithSemantic('role:control');
+  const UTIL_SPAS = spaIdsWithSemantic('role:utility');
+  const PET_SPAS = spaIdsWithSemantic('role:pet');
+  const MOBILITY_SPAS = spaIdsWithSemantic('role:mobility');
 
   interface ClassScores {
     classId: number;
@@ -16808,12 +16372,12 @@ export async function getClassComparisonRadar(): Promise<string> {
   const dimensions = ['healing', 'tanking', 'nuking', 'crowdControl', 'utility', 'buffing', 'pets', 'mobility'] as const;
   const rawScores: ClassScores[] = [];
 
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     let healing = 0, tanking = 0, nuking = 0, crowdControl = 0;
     let utility = 0, buffing = 0, pets = 0, mobility = 0;
 
     for (const spell of spells.values()) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
       if (level < 1 || level > 254) continue;
       if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
 
@@ -17028,12 +16592,12 @@ export async function getGroupCompositionAdvisor(): Promise<string> {
   lines.push('*Optimal 6-person group compositions based on class role synergy and spell coverage.*', '');
 
   // Build role scores per class (same logic as class role analysis)
-  const HEAL_SPAS = new Set([0, 147]);
-  const TANK_SPAS = new Set([1, 55, 69, 162, 172]);
-  const DPS_SPAS = new Set([0, 79, 85, 119, 330, 374, 413]);
-  const CC_SPAS = new Set([21, 22, 23, 31, 74]);
-  const BUFF_SPAS = new Set([2, 3, 4, 5, 11, 15, 21, 35, 36, 55, 69, 100, 127, 170, 192, 264, 294]);
-  const UTILITY_SPAS = new Set([3, 26, 57, 59, 106, 123]);
+  const HEAL_SPAS = spaIdsWithSemantic('role:heal');
+  const TANK_SPAS = spaIdsWithSemantic('role:tank');
+  const DPS_SPAS = spaIdsWithSemantic('role:dps');
+  const CC_SPAS = spaIdsWithSemantic('role:control');
+  const BUFF_SPAS = spaIdsWithSemantic('role:buff');
+  const UTILITY_SPAS = spaIdsWithSemantic('role:utility');
 
   interface ClassProfile {
     classId: number;
@@ -17052,12 +16616,12 @@ export async function getGroupCompositionAdvisor(): Promise<string> {
 
   const profiles: ClassProfile[] = [];
 
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     let heal = 0, tank = 0, dps = 0, cc = 0, buff = 0, utility = 0;
     let totalSpells = 0;
 
     for (const spell of spells.values()) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
       if (level < 1 || level > 254) continue;
       if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
 
@@ -17087,7 +16651,7 @@ export async function getGroupCompositionAdvisor(): Promise<string> {
 
     let hp = 0, mana = 0;
     if (baseStats) {
-      const stat = baseStats.find(s => s.classId === cid && s.level === 100);
+      const stat = baseStats.find(s => s.classId === cid && s.level === PROFILE_REFERENCE_LEVEL);
       if (stat) { hp = stat.hp; mana = stat.mana; }
     }
 
@@ -17223,12 +16787,12 @@ export async function getClassEndgameProfile(className: string): Promise<string>
 
   const fullName = CLASS_IDS[classId];
   const short = CLASS_SHORT[classId];
-  const MAX_LEVEL = 125;
+  const MAX_LEVEL = MAX_GAME_LEVEL;
 
   const lines = [`# ${fullName} (${short}) — Endgame Profile (Level ${MAX_LEVEL})`, ''];
 
   // Base stats at max level
-  lines.push('## Base Stats at Level 125', '');
+  lines.push(`## Base Stats at Level ${MAX_GAME_LEVEL}`, '');
   if (baseStats) {
     const stat = baseStats.find(s => s.classId === classId && s.level === MAX_LEVEL);
     if (stat) {
@@ -17241,7 +16805,7 @@ export async function getClassEndgameProfile(className: string): Promise<string>
       lines.push(`| Mana Regen | ${stat.manaRegen} |`);
       lines.push(`| End Regen | ${stat.enduranceRegen} |`);
     } else {
-      lines.push('*No base stat data at level 125.*');
+      lines.push(`*No base stat data at level ${MAX_GAME_LEVEL}.*`);
     }
   }
 
@@ -17254,7 +16818,7 @@ export async function getClassEndgameProfile(className: string): Promise<string>
   }
 
   // Skill caps at max level
-  lines.push('', '## Skill Caps at Level 125', '');
+  lines.push('', `## Skill Caps at Level ${MAX_GAME_LEVEL}`, '');
   if (skillCaps) {
     const caps = skillCaps.filter(s => s.classId === classId && s.level === MAX_LEVEL && s.cap > 0);
     if (caps.length > 0) {
@@ -17267,7 +16831,7 @@ export async function getClassEndgameProfile(className: string): Promise<string>
       }
       lines.push(``, `*${caps.length} skills available*`);
     } else {
-      lines.push('*No skill data at level 125.*');
+      lines.push(`*No skill data at level ${MAX_GAME_LEVEL}.*`);
     }
   }
 
@@ -17278,14 +16842,18 @@ export async function getClassEndgameProfile(className: string): Promise<string>
   const levelBuckets = new Map<string, number>();
   const effectSet = new Set<number>();
   let maxSpellLevel = 0;
+  const spellLevelBrackets = configuredBrackets([
+    [1, 60], [61, 70], [71, 80], [81, 90], [91, 100],
+    [101, 110], [111, Number.MAX_SAFE_INTEGER],
+  ]);
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level < 1 || level > 254) continue;
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
 
     totalSpells++;
-    if (level <= 125 && level > maxSpellLevel) maxSpellLevel = level;
+    if (level <= MAX_GAME_LEVEL && level > maxSpellLevel) maxSpellLevel = level;
     const isBen = spell.fields[SF.BENEFICIAL] === '1';
     if (isBen) beneficial++; else detrimental++;
 
@@ -17298,8 +16866,8 @@ export async function getClassEndgameProfile(className: string): Promise<string>
     categoryMap.set(catName, entry);
 
     // Level bucket
-    const bracket = level <= 60 ? '1-60' : level <= 70 ? '61-70' : level <= 80 ? '71-80' :
-      level <= 90 ? '81-90' : level <= 100 ? '91-100' : level <= 110 ? '101-110' : '111-125';
+    const bracketRange = spellLevelBrackets.find(([minimum, maximum]) => level >= minimum && level <= maximum);
+    const bracket = bracketRange ? `${bracketRange[0]}-${bracketRange[1]}` : `Outside 1-${MAX_GAME_LEVEL}`;
     levelBuckets.set(bracket, (levelBuckets.get(bracket) || 0) + 1);
 
     // Track unique SPAs
@@ -17326,7 +16894,7 @@ export async function getClassEndgameProfile(className: string): Promise<string>
 
   // Level distribution
   lines.push('', '### Spells by Level Bracket', '');
-  const brackets = ['1-60', '61-70', '71-80', '81-90', '91-100', '101-110', '111-125'];
+  const brackets = spellLevelBrackets.map(([minimum, maximum]) => `${minimum}-${maximum}`);
   for (const b of brackets) {
     const count = levelBuckets.get(b) || 0;
     const bar = '#'.repeat(Math.min(Math.round(count / 5), 40));
@@ -17344,15 +16912,15 @@ export async function getClassEndgameProfile(className: string): Promise<string>
 
   // Role score (quick version)
   lines.push('', '## Role Assessment', '');
-  const HEAL_SPAS = new Set([0, 147]);
-  const TANK_SPAS = new Set([1, 55, 69, 162, 172]);
-  const DPS_SPAS = new Set([0, 79, 85, 119, 330, 374, 413]);
-  const CC_SPAS = new Set([21, 22, 23, 31, 74]);
-  const UTILITY_SPAS_LOCAL = new Set([3, 26, 57, 59, 106, 123]);
+  const HEAL_SPAS = spaIdsWithSemantic('role:heal');
+  const TANK_SPAS = spaIdsWithSemantic('role:tank');
+  const DPS_SPAS = spaIdsWithSemantic('role:dps');
+  const CC_SPAS = spaIdsWithSemantic('role:control');
+  const UTILITY_SPAS_LOCAL = spaIdsWithSemantic('role:utility');
 
   let healScore = 0, tankScore = 0, dpsScore = 0, ccScore = 0, utilityScore = 0;
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level < 1 || level > 254) continue;
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
 
@@ -17427,7 +16995,7 @@ export async function getSpellEffectRarityIndex(): Promise<string> {
   const classSPAs: Map<number, Map<number, number>> = new Map(); // classId -> spaId -> count
   const globalSPAs: Map<number, Set<number>> = new Map(); // spaId -> set of classIds that have it
 
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     classSPAs.set(cid, new Map());
   }
 
@@ -17449,8 +17017,8 @@ export async function getSpellEffectRarityIndex(): Promise<string> {
       }
     }
 
-    for (let cid = 1; cid <= 16; cid++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+    for (const cid of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
       if (level < 1 || level > 254) continue;
 
       const classMap = classSPAs.get(cid)!;
@@ -17477,7 +17045,7 @@ export async function getSpellEffectRarityIndex(): Promise<string> {
     }
   }
 
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const exclusives = exclusiveByClass.get(cid) || [];
     if (exclusives.length > 0) {
       exclusives.sort((a, b) => b.count - a.count);
@@ -17510,9 +17078,9 @@ export async function getSpellEffectRarityIndex(): Promise<string> {
     lines.push(`| ${e.name} | ${e.classes.join(', ')} | ${e.total} |`);
   }
 
-  // Universal effects (available to all 16 classes)
-  const universalSPAs = [...globalSPAs.entries()].filter(([, c]) => c.size === 16);
-  lines.push('', `## Universal Effects (All 16 Classes): ${universalSPAs.length}`, '');
+  // Universal effects (available to every active class in the selected profile)
+  const universalSPAs = [...globalSPAs.entries()].filter(([, c]) => c.size === CLASS_ID_LIST.length);
+  lines.push('', `## Universal Effects (All ${CLASS_ID_LIST.length} Active Classes): ${universalSPAs.length}`, '');
   const universalNames = universalSPAs
     .map(([spaId]) => SPA_NAMES[spaId] || `SPA ${spaId}`)
     .sort()
@@ -17524,7 +17092,7 @@ export async function getSpellEffectRarityIndex(): Promise<string> {
   lines.push('| Class | Unique SPAs | Exclusive | Rare (≤3) |');
   lines.push('|-------|----------:|----------:|----------:|');
   const diversityData: { cid: number; total: number; exclusive: number; rare: number }[] = [];
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const total = classSPAs.get(cid)!.size;
     const exclusive = (exclusiveByClass.get(cid) || []).length;
     const rare = [...globalSPAs.entries()].filter(([spaId, classes]) => classes.has(cid) && classes.size <= 3).length;
@@ -17551,10 +17119,10 @@ export async function getMercenaryClassSynergy(): Promise<string> {
   lines.push('*Which mercenary type best complements each class based on role gaps.*', '');
 
   // Build role scores per class
-  const HEAL_SPAS = new Set([0, 147]);
-  const TANK_SPAS = new Set([1, 55, 69, 162, 172]);
-  const DPS_SPAS_LOCAL = new Set([0, 79, 85, 119, 330, 374, 413]);
-  const CC_SPAS = new Set([21, 22, 23, 31, 74]);
+  const HEAL_SPAS = spaIdsWithSemantic('role:heal');
+  const TANK_SPAS = spaIdsWithSemantic('role:tank');
+  const DPS_SPAS_LOCAL = spaIdsWithSemantic('role:dps');
+  const CC_SPAS = spaIdsWithSemantic('role:control');
 
   interface ClassRole {
     classId: number;
@@ -17570,11 +17138,11 @@ export async function getMercenaryClassSynergy(): Promise<string> {
 
   const roles: ClassRole[] = [];
 
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     let heal = 0, tank = 0, dps = 0, cc = 0;
 
     for (const spell of spells.values()) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
       if (level < 1 || level > 254) continue;
       if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
 
@@ -17600,7 +17168,7 @@ export async function getMercenaryClassSynergy(): Promise<string> {
 
     let hp = 0, mana = 0;
     if (baseStats) {
-      const stat = baseStats.find(s => s.classId === cid && s.level === 100);
+      const stat = baseStats.find(s => s.classId === cid && s.level === PROFILE_REFERENCE_LEVEL);
       if (stat) { hp = stat.hp; mana = stat.mana; }
     }
 
@@ -18799,7 +18367,7 @@ export async function getClassGroupBuffContribution(): Promise<string> {
 
   const classBufs: Map<number, BuffInfo[]> = new Map();
 
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     classBufs.set(cid, []);
   }
 
@@ -18813,8 +18381,8 @@ export async function getClassGroupBuffContribution(): Promise<string> {
     const catId = parseInt(spell.fields[SF.CATEGORY]) || 0;
     const catName = catId === 0 ? 'Uncategorized' : (spellCategories?.get(catId) || `Category ${catId}`);
 
-    for (let cid = 1; cid <= 16; cid++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+    for (const cid of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
       if (level < 1 || level > 254) continue;
       classBufs.get(cid)!.push({ name: spell.name, category: catName, level, targetType });
     }
@@ -18825,7 +18393,7 @@ export async function getClassGroupBuffContribution(): Promise<string> {
   lines.push('| Class | Group Buffs | Top Categories |');
   lines.push('|-------|----------:|----------------|');
 
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const bufs = classBufs.get(cid)!;
     // Count by category
     const catCounts = new Map<string, number>();
@@ -18843,7 +18411,7 @@ export async function getClassGroupBuffContribution(): Promise<string> {
 
   // Map category to which classes provide it as a group buff
   const categoryClasses = new Map<string, Set<number>>();
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     for (const b of classBufs.get(cid)!) {
       if (!categoryClasses.has(b.category)) categoryClasses.set(b.category, new Set());
       categoryClasses.get(b.category)!.add(cid);
@@ -18888,10 +18456,10 @@ export async function getClassGroupBuffContribution(): Promise<string> {
     }
   }
 
-  // Universal categories (all 16 classes)
-  const universalCats = [...categoryClasses.entries()].filter(([, c]) => c.size === 16);
+  // Universal categories (all active classes in the selected profile)
+  const universalCats = [...categoryClasses.entries()].filter(([, c]) => c.size === CLASS_ID_LIST.length);
   if (universalCats.length > 0) {
-    lines.push('', `## Universal Group Buff Categories (All 16 Classes): ${universalCats.length}`, '');
+    lines.push('', `## Universal Group Buff Categories (All ${CLASS_ID_LIST.length} Active Classes): ${universalCats.length}`, '');
     lines.push(universalCats.map(([c]) => c).join(', '));
   }
 
@@ -18911,7 +18479,7 @@ export async function getClassSynergyMatrix(): Promise<string> {
   // Build a map of class → set of group buff categories (beneficial, group-target)
   const GROUP_TARGETS = new Set(['3', '41', '40']);
   const classCategories: Map<number, Set<string>> = new Map();
-  for (let cid = 1; cid <= 16; cid++) classCategories.set(cid, new Set());
+  for (const cid of CLASS_ID_LIST) classCategories.set(cid, new Set());
 
   for (const spell of spells.values()) {
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
@@ -18919,8 +18487,8 @@ export async function getClassSynergyMatrix(): Promise<string> {
     if (!GROUP_TARGETS.has(spell.fields[SF.TARGET_TYPE] || '')) continue;
     const catId = parseInt(spell.fields[SF.CATEGORY]) || 0;
     const catName = catId === 0 ? 'Uncategorized' : (spellCategories?.get(catId) || `Category ${catId}`);
-    for (let cid = 1; cid <= 16; cid++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+    for (const cid of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
       if (level >= 1 && level <= 254) {
         classCategories.get(cid)!.add(catName);
       }
@@ -18931,8 +18499,8 @@ export async function getClassSynergyMatrix(): Promise<string> {
   interface PairScore { c1: number; c2: number; union: number; exclusive1: number; exclusive2: number; shared: number }
   const pairs: PairScore[] = [];
 
-  for (let c1 = 1; c1 <= 16; c1++) {
-    for (let c2 = c1 + 1; c2 <= 16; c2++) {
+  for (const c1 of CLASS_ID_LIST) {
+    for (const c2 of CLASS_ID_LIST.filter(id => id > c1)) {
       const cats1 = classCategories.get(c1)!;
       const cats2 = classCategories.get(c2)!;
       const union = new Set([...cats1, ...cats2]);
@@ -18968,7 +18536,7 @@ export async function getClassSynergyMatrix(): Promise<string> {
   lines.push('', '## Best Partner for Each Class', '');
   lines.push('| Class | Best Partner | Union Categories | Unique Contribution |');
   lines.push('|-------|-------------|------:|---------------------|');
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const myPairs = pairs.filter(p => p.c1 === cid || p.c2 === cid);
     myPairs.sort((a, b) => b.union - a.union);
     if (myPairs.length > 0) {
@@ -19051,8 +18619,8 @@ export async function getSpellEffectEncyclopedia(spaId: string): Promise<string>
     const catId = parseInt(spell.fields[SF.CATEGORY]) || 0;
     const catName = catId === 0 ? 'Uncategorized' : (spellCategories?.get(catId) || `Category ${catId}`);
     const levels = new Map<number, number>();
-    for (let cid = 1; cid <= 16; cid++) {
-      const lv = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+    for (const cid of CLASS_ID_LIST) {
+      const lv = getSpellClassLevel(spell.fields, cid) || 255;
       if (lv >= 1 && lv <= 254) levels.set(cid, lv);
     }
 
@@ -19075,7 +18643,7 @@ export async function getSpellEffectEncyclopedia(spaId: string): Promise<string>
   lines.push('', '## Class Distribution', '');
   lines.push('| Class | Spells | Min Level | Max Level |');
   lines.push('|-------|------:|----------:|----------:|');
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const classSpells = matchingSpells.filter(s => s.level.has(cid));
     if (classSpells.length === 0) {
       lines.push(`| ${CLASS_IDS[cid]} (${CLASS_SHORT[cid]}) | 0 | — | — |`);
@@ -19390,27 +18958,27 @@ export async function getSpellDebuffComparisonByClass(): Promise<string> {
   if (!spells || spells.size === 0) return 'Spell data not available.';
 
   const lines = ['# Spell Debuff Comparison by Class', ''];
-  lines.push('*Compare debuff arsenals across all 16 classes.*', '');
+  lines.push(`*Compare debuff arsenals across all ${CLASS_ID_LIST.length} classes.*`, '');
 
   // Define debuff categories by SPA and conditions
   const debuffTypes: { name: string; test: (spa: number, base: number, beneficial: boolean) => boolean }[] = [
-    { name: 'Slow (Melee)', test: (spa, _b, ben) => spa === 11 && !ben },
-    { name: 'Root', test: (spa) => spa === 99 },
-    { name: 'Stun', test: (spa) => spa === 21 },
-    { name: 'Mesmerize', test: (spa) => spa === 31 },
-    { name: 'Charm', test: (spa) => spa === 22 },
-    { name: 'Snare', test: (spa, _b, ben) => spa === 3 && !ben },
-    { name: 'HP DoT', test: (spa, base, ben) => spa === 0 && base < 0 && !ben },
-    { name: 'Mana Drain', test: (spa, base) => spa === 15 && base < 0 },
-    { name: 'Blind', test: (spa) => spa === 20 },
-    { name: 'Fear', test: (spa) => spa === 23 },
-    { name: 'Silence', test: (spa) => spa === 96 },
-    { name: 'Dispel', test: (spa) => spa === 27 },
+    { name: 'Slow (Melee)', test: (spa, _b, ben) => spaHasSemantic(spa, 'effect:slow') && !ben },
+    { name: 'Root', test: (spa) => spaHasSemantic(spa, 'effect:root') },
+    { name: 'Stun', test: (spa) => spaHasSemantic(spa, 'effect:stun') },
+    { name: 'Mesmerize', test: (spa) => spaHasSemantic(spa, 'effect:mesmerize') },
+    { name: 'Charm', test: (spa) => spaHasSemantic(spa, 'effect:charm') },
+    { name: 'Snare', test: (spa, _b, ben) => spaHasSemantic(spa, 'effect:snare') && !ben },
+    { name: 'HP DoT', test: (spa, base, ben) => spaHasSemantic(spa, 'effect:hitPoints') && base < 0 && !ben },
+    { name: 'Mana Drain', test: (spa, base) => spaHasSemantic(spa, 'effect:mana') && base < 0 },
+    { name: 'Blind', test: (spa) => spaHasSemantic(spa, 'effect:blind') },
+    { name: 'Fear', test: (spa) => spaHasSemantic(spa, 'effect:fear') },
+    { name: 'Silence', test: (spa) => spaHasSemantic(spa, 'effect:silence') },
+    { name: 'Dispel', test: (spa) => spaHasSemantic(spa, 'effect:dispel') },
   ];
 
   // Count debuff spells per class per type
   const classDebuffs: Map<number, Map<string, number>> = new Map();
-  for (let cid = 1; cid <= 16; cid++) classDebuffs.set(cid, new Map());
+  for (const cid of CLASS_ID_LIST) classDebuffs.set(cid, new Map());
 
   for (const spell of spells.values()) {
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
@@ -19445,8 +19013,8 @@ export async function getSpellDebuffComparisonByClass(): Promise<string> {
 
     if (spellDebuffTypes.size === 0) continue;
 
-    for (let cid = 1; cid <= 16; cid++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+    for (const cid of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
       if (level >= 1 && level <= 254) {
         const dm = classDebuffs.get(cid)!;
         for (const dt of spellDebuffTypes) {
@@ -19462,7 +19030,7 @@ export async function getSpellDebuffComparisonByClass(): Promise<string> {
   lines.push(`| Class | ${dtNames.join(' | ')} | Total |`);
   lines.push(`|-------|${dtNames.map(() => '---:').join('|')}|------:|`);
 
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const dm = classDebuffs.get(cid)!;
     const cells = dtNames.map(dt => {
       const count = dm.get(dt) || 0;
@@ -19476,7 +19044,7 @@ export async function getSpellDebuffComparisonByClass(): Promise<string> {
   lines.push('', '## Debuff Type Rankings (Top 3 Classes Each)', '');
   for (const dt of debuffTypes) {
     const classRanks: { cid: number; count: number }[] = [];
-    for (let cid = 1; cid <= 16; cid++) {
+    for (const cid of CLASS_ID_LIST) {
       const count = classDebuffs.get(cid)!.get(dt.name) || 0;
       if (count > 0) classRanks.push({ cid, count });
     }
@@ -19490,7 +19058,7 @@ export async function getSpellDebuffComparisonByClass(): Promise<string> {
   // Class debuff diversity (how many different debuff types each class has)
   lines.push('', '## Debuff Diversity by Class', '');
   const diversityRanks: { cid: number; types: number; total: number }[] = [];
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const dm = classDebuffs.get(cid)!;
     const types = [...dm.values()].filter(v => v > 0).length;
     const total = [...dm.values()].reduce((s, v) => s + v, 0);
@@ -19508,7 +19076,7 @@ export async function getSpellDebuffComparisonByClass(): Promise<string> {
   lines.push('', '## Rare Debuff Access (1-2 Classes)', '');
   for (const dt of debuffTypes) {
     const hasIt: number[] = [];
-    for (let cid = 1; cid <= 16; cid++) {
+    for (const cid of CLASS_ID_LIST) {
       if ((classDebuffs.get(cid)!.get(dt.name) || 0) > 0) hasIt.push(cid);
     }
     if (hasIt.length >= 1 && hasIt.length <= 2) {
@@ -19528,15 +19096,15 @@ export async function getContentProgressionPathway(): Promise<string> {
   const lines = ['# Content Progression Pathway', ''];
   lines.push('*Milestone levels showing new content unlocked at each tier.*', '');
 
-  const milestones = [1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120, 125];
+  const milestones = configuredMilestones([1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120]);
 
   // Pre-compute: spells per level per class
   const spellsByLevel = new Map<number, number>(); // level -> total new spells
   for (const spell of spells.values()) {
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
-    for (let cid = 1; cid <= 16; cid++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
-      if (level >= 1 && level <= 125) {
+    for (const cid of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
+      if (level >= 1 && level <= MAX_GAME_LEVEL) {
         spellsByLevel.set(level, (spellsByLevel.get(level) || 0) + 1);
       }
     }
@@ -19576,7 +19144,7 @@ export async function getContentProgressionPathway(): Promise<string> {
   }
 
   // Detail view for key milestones
-  const keyMilestones = [1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 125];
+  const keyMilestones = configuredMilestones([1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
   lines.push('', '## Key Milestone Details', '');
 
   for (const ml of keyMilestones) {
@@ -19584,11 +19152,11 @@ export async function getContentProgressionPathway(): Promise<string> {
 
     // Spells at this level by class
     const classSpellCounts: { name: string; count: number }[] = [];
-    for (let cid = 1; cid <= 16; cid++) {
+    for (const cid of CLASS_ID_LIST) {
       let count = 0;
       for (const spell of spells.values()) {
         if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
-        const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+        const level = getSpellClassLevel(spell.fields, cid) || 255;
         if (level === ml) count++;
       }
       if (count > 0) classSpellCounts.push({ name: CLASS_SHORT[cid], count });
@@ -19677,7 +19245,7 @@ export async function getSpellBuffDurationTierList(): Promise<string> {
 
   // Count beneficial spells by duration tier per class
   const classTierCounts: Map<number, Map<DurTier, number>> = new Map();
-  for (let cid = 1; cid <= 16; cid++) classTierCounts.set(cid, new Map());
+  for (const cid of CLASS_ID_LIST) classTierCounts.set(cid, new Map());
   const overallTierCounts = new Map<DurTier, number>();
 
   for (const spell of spells.values()) {
@@ -19691,8 +19259,8 @@ export async function getSpellBuffDurationTierList(): Promise<string> {
 
     overallTierCounts.set(tier, (overallTierCounts.get(tier) || 0) + 1);
 
-    for (let cid = 1; cid <= 16; cid++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+    for (const cid of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
       if (level >= 1 && level <= 254) {
         const m = classTierCounts.get(cid)!;
         m.set(tier, (m.get(tier) || 0) + 1);
@@ -19715,7 +19283,7 @@ export async function getSpellBuffDurationTierList(): Promise<string> {
   lines.push(`| Class | ${tierOrder.join(' | ')} | Total |`);
   lines.push(`|-------|${tierOrder.map(() => '---:').join('|')}|------:|`);
 
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const m = classTierCounts.get(cid)!;
     const cells = tierOrder.map(t => String(m.get(t) || 0));
     const total = [...m.values()].reduce((s, v) => s + v, 0);
@@ -19725,7 +19293,7 @@ export async function getSpellBuffDurationTierList(): Promise<string> {
   // Buff upkeep rankings (% of long-duration buffs)
   lines.push('', '## Buff Upkeep Profile (% Long/Very Long/Permanent)', '');
   const upkeepRanks: { cid: number; longPct: number; total: number }[] = [];
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const m = classTierCounts.get(cid)!;
     const total = [...m.values()].reduce((s, v) => s + v, 0);
     const longCount = (m.get('Long (5-30min)') || 0) + (m.get('Very Long (30min+)') || 0) + (m.get('Permanent') || 0);
@@ -19752,7 +19320,7 @@ export async function getClassHealingComparisonMatrix(): Promise<string> {
   if (!spells || spells.size === 0) return 'Spell data not available.';
 
   const lines = ['# Class Healing Comparison Matrix', ''];
-  lines.push('*Compare healing capabilities across all 16 classes.*', '');
+  lines.push(`*Compare healing capabilities across all ${CLASS_ID_LIST.length} classes.*`, '');
 
   // Heal types: SPA 0 with positive base and beneficial
   // Categories: Direct Heal, HoT, Group Heal, Cure, Resurrect
@@ -19767,7 +19335,7 @@ export async function getClassHealingComparisonMatrix(): Promise<string> {
   }
 
   const classHeals: Map<number, HealInfo> = new Map();
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     classHeals.set(cid, { direct: 0, hot: 0, group: 0, cure: 0, resurrect: 0 });
   }
 
@@ -19796,10 +19364,10 @@ export async function getClassHealingComparisonMatrix(): Promise<string> {
       if (parts.length >= 3) {
         const spa = parseInt(parts[1]);
         const base = parseInt(parts[2]) || 0;
-        if (spa === 0 && base > 0) hasHeal = true;
-        if (spa === 100) hasHoTSPA = true; // HoT SPA
-        if (spa === 35 || spa === 36 || spa === 37) hasCure = true;
-        if (spa === 82) hasRez = true;
+        if (spaHasSemantic(spa, 'effect:hitPoints') && base > 0) hasHeal = true;
+        if (spaHasSemantic(spa, 'effect:healOverTime')) hasHoTSPA = true;
+        if (spaHasSemantic(spa, 'effect:cure')) hasCure = true;
+        if (spaHasSemantic(spa, 'effect:resurrection')) hasRez = true;
       }
     }
 
@@ -19811,8 +19379,8 @@ export async function getClassHealingComparisonMatrix(): Promise<string> {
     const durValue = parseInt(spell.fields[SF.DURATION_VALUE]) || 0;
     const hasDuration = durFormula > 0 || durValue > 0;
 
-    for (let cid = 1; cid <= 16; cid++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+    for (const cid of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
       if (level < 1 || level > 254) continue;
 
       const h = classHeals.get(cid)!;
@@ -19830,7 +19398,7 @@ export async function getClassHealingComparisonMatrix(): Promise<string> {
   lines.push('## Healing Arsenal by Class', '');
   lines.push('| Class | Direct | HoT | Group | Cure | Resurrect | Total |');
   lines.push('|-------|------:|----:|------:|-----:|----------:|------:|');
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const h = classHeals.get(cid)!;
     const total = h.direct + h.hot + h.group + h.cure + h.resurrect;
     lines.push(`| ${CLASS_IDS[cid]} (${CLASS_SHORT[cid]}) | ${h.direct} | ${h.hot} | ${h.group} | ${h.cure} | ${h.resurrect} | ${total} |`);
@@ -19842,7 +19410,7 @@ export async function getClassHealingComparisonMatrix(): Promise<string> {
   const healLabels: Record<keyof HealInfo, string> = { direct: 'Direct Heal', hot: 'Heal over Time', group: 'Group Heal', cure: 'Cure', resurrect: 'Resurrect' };
   for (const type of healTypes) {
     const ranked = [];
-    for (let cid = 1; cid <= 16; cid++) {
+    for (const cid of CLASS_ID_LIST) {
       const count = classHeals.get(cid)![type];
       if (count > 0) ranked.push({ cid, count });
     }
@@ -19855,7 +19423,7 @@ export async function getClassHealingComparisonMatrix(): Promise<string> {
 
   // Healing role classification
   lines.push('', '## Healing Role Classification', '');
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const h = classHeals.get(cid)!;
     const total = h.direct + h.hot + h.group + h.cure + h.resurrect;
     let role: string;
@@ -20022,8 +19590,8 @@ export async function getSpellDamageEfficiency(className: string): Promise<strin
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
     if (spell.fields[SF.BENEFICIAL] === '1') continue; // detrimental only
 
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]) || 255;
-    if (level < 1 || level > 125) continue;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
+    if (level < 1 || level > MAX_GAME_LEVEL) continue;
 
     const mana = parseInt(spell.fields[SF.MANA]) || 0;
     if (mana <= 0) continue;
@@ -20045,7 +19613,7 @@ export async function getSpellDamageEfficiency(className: string): Promise<strin
       if (parts.length >= 3) {
         const spa = parseInt(parts[1]);
         const base = parseInt(parts[2]) || 0;
-        if (spa === 0 && base < 0) totalDmg += Math.abs(base);
+        if (spaHasSemantic(spa, 'effect:hitPoints') && base < 0) totalDmg += Math.abs(base);
       }
     }
     if (totalDmg <= 0) continue;
@@ -20085,7 +19653,7 @@ export async function getSpellDamageEfficiency(className: string): Promise<strin
 
   // Efficiency by level bracket
   lines.push('', '## Efficiency by Level Bracket', '');
-  const brackets = [[1, 20], [21, 40], [41, 60], [61, 80], [81, 100], [101, 125]];
+  const brackets = configuredBrackets([[1, 20], [21, 40], [41, 60], [61, 80], [81, 100], [101, Number.MAX_SAFE_INTEGER]]);
   lines.push('| Bracket | Spells | Avg DPM | Best DPM | Best Spell |');
   lines.push('|---------|------:|--------:|---------:|------------|');
   for (const [lo, hi] of brackets) {
@@ -20283,12 +19851,12 @@ export async function getClassPetComparisonMatrix(): Promise<string> {
   if (!spells || spells.size === 0) return 'Spell data not available.';
 
   const lines = ['# Class Pet Comparison Matrix', ''];
-  lines.push('*Compare pet capabilities across all 16 classes.*', '');
+  lines.push(`*Compare pet capabilities across all ${CLASS_ID_LIST.length} classes.*`, '');
 
   // Pet-related SPAs: 33=Summon Pet, 106=Pet Power, 109=Pet HP, 367=Pet Flurry
   // Also: SPA 22=Charm (temporary pet), SPA 71=Summon Swarm Pet
   // Categories: "Pet", "Charm", or names containing "pet", "ward", "swarm"
-  const PET_SPAS = new Set([33, 106, 109, 367, 71, 150, 152, 162, 168, 169]);
+  const PET_SPAS = spaIdsWithSemantic('role:pet');
   // SPA 22 = Charm counts separately
 
   interface PetInfo {
@@ -20302,7 +19870,7 @@ export async function getClassPetComparisonMatrix(): Promise<string> {
   }
 
   const classPets: Map<number, PetInfo> = new Map();
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     classPets.set(cid, { summon: 0, charm: 0, swarm: 0, buff: 0, total: 0, minLevel: 255, maxLevel: 0 });
   }
 
@@ -20326,17 +19894,17 @@ export async function getClassPetComparisonMatrix(): Promise<string> {
       const parts = slot.split('|');
       if (parts.length >= 3) {
         const spa = parseInt(parts[1]);
-        if (spa === 33) hasSummon = true;
-        else if (spa === 22) hasCharm = true;
-        else if (spa === 71) hasSwarm = true;
+        if (spaHasSemantic(spa, 'effect:summonPet')) hasSummon = true;
+        else if (spaHasSemantic(spa, 'effect:charm')) hasCharm = true;
+        else if (spaHasSemantic(spa, 'effect:swarmPet')) hasSwarm = true;
         else if (PET_SPAS.has(spa)) hasPetBuff = true;
       }
     }
 
     if (!hasSummon && !hasCharm && !hasSwarm && !hasPetBuff) continue;
 
-    for (let cid = 1; cid <= 16; cid++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+    for (const cid of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
       if (level < 1 || level > 254) continue;
 
       const p = classPets.get(cid)!;
@@ -20354,7 +19922,7 @@ export async function getClassPetComparisonMatrix(): Promise<string> {
   lines.push('## Pet Arsenal by Class', '');
   lines.push('| Class | Summon | Charm | Swarm | Pet Buffs | Total | First Lv | Last Lv |');
   lines.push('|-------|------:|------:|------:|----------:|------:|---------:|--------:|');
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const p = classPets.get(cid)!;
     const first = p.minLevel <= 254 ? String(p.minLevel) : '—';
     const last = p.maxLevel > 0 ? String(p.maxLevel) : '—';
@@ -20376,7 +19944,7 @@ export async function getClassPetComparisonMatrix(): Promise<string> {
 
   // Pet class tier
   lines.push('', '## Pet Class Tiers', '');
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const p = classPets.get(cid)!;
     let tier: string;
     if (p.summon >= 20) tier = 'Primary Pet Class';
@@ -20426,7 +19994,7 @@ export async function getSpellResistBarChart(resistType: string): Promise<string
   }
 
   const classInfo: Map<number, ResistInfo> = new Map();
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     classInfo.set(cid, { total: 0, beneficial: 0, detrimental: 0, levels: [] });
   }
   let totalSpells = 0;
@@ -20441,8 +20009,8 @@ export async function getSpellResistBarChart(resistType: string): Promise<string
     totalSpells++;
     if (isBen) totalBen++;
 
-    for (let cid = 1; cid <= 16; cid++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+    for (const cid of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
       if (level < 1 || level > 254) continue;
       const info = classInfo.get(cid)!;
       info.total++;
@@ -20458,7 +20026,7 @@ export async function getSpellResistBarChart(resistType: string): Promise<string
   lines.push('## Spells by Class', '');
   lines.push('| Class | Total | Beneficial | Detrimental | Min Lv | Max Lv | Avg Lv |');
   lines.push('|-------|------:|-----------:|----------:|-------:|-------:|-------:|');
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const info = classInfo.get(cid)!;
     if (info.total === 0) {
       lines.push(`| ${CLASS_IDS[cid]} (${CLASS_SHORT[cid]}) | 0 | — | — | — | — | — |`);
@@ -20481,7 +20049,7 @@ export async function getSpellResistBarChart(resistType: string): Promise<string
 
   // Level distribution across brackets
   lines.push('', '## Level Distribution', '');
-  const brackets = [[1, 20], [21, 40], [41, 60], [61, 80], [81, 100], [101, 125]];
+  const brackets = configuredBrackets([[1, 20], [21, 40], [41, 60], [61, 80], [81, 100], [101, Number.MAX_SAFE_INTEGER]]);
   lines.push('| Bracket | Spells | % |');
   lines.push('|---------|------:|---:|');
   for (const [lo, hi] of brackets) {
@@ -20489,8 +20057,8 @@ export async function getSpellResistBarChart(resistType: string): Promise<string
     for (const spell of spells.values()) {
       if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
       if ((parseInt(spell.fields[SF.RESIST_TYPE]) || 0) !== resistId) continue;
-      for (let cid = 1; cid <= 16; cid++) {
-        const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+      for (const cid of CLASS_ID_LIST) {
+        const level = getSpellClassLevel(spell.fields, cid) || 255;
         if (level >= lo && level <= hi) { count++; break; }
       }
     }
@@ -20726,7 +20294,7 @@ export async function getZoneLevelGapAnalysis(): Promise<string> {
     }
   }
 
-  // Coverage chart (1-125)
+  // Coverage chart for the selected profile range
   lines.push('## Zone Coverage by Level', '');
   lines.push('| Level | Zones | Bar |');
   lines.push('|------:|------:|-----|');
@@ -20734,7 +20302,7 @@ export async function getZoneLevelGapAnalysis(): Promise<string> {
   let gapLevels: number[] = [];
   let sparseLevels: number[] = [];
 
-  for (let lv = 1; lv <= 125; lv++) {
+  for (let lv = 1; lv <= MAX_GAME_LEVEL; lv++) {
     const count = zonesPerLevel.get(lv) || 0;
     if (count === 0) gapLevels.push(lv);
     else if (count <= 3) sparseLevels.push(lv);
@@ -20750,7 +20318,7 @@ export async function getZoneLevelGapAnalysis(): Promise<string> {
   // Gap summary
   lines.push('', '## Level Gaps (No Zones)', '');
   if (gapLevels.length === 0) {
-    lines.push('No level gaps found — all levels 1-125 have at least one zone.');
+    lines.push(`No level gaps found — all levels 1-${MAX_GAME_LEVEL} have at least one zone.`);
   } else {
     // Group consecutive gaps into ranges
     const ranges: [number, number][] = [];
@@ -20815,9 +20383,9 @@ export async function getZoneLevelGapAnalysis(): Promise<string> {
   // Overall statistics
   const levelsWithZones = [...zonesPerLevel.entries()].filter(([, c]) => c > 0).length;
   lines.push('', '## Statistics', '');
-  lines.push(`- **Levels with zones:** ${levelsWithZones}/125`);
-  lines.push(`- **Levels without zones:** ${125 - levelsWithZones}`);
-  lines.push(`- **Average zones per level:** ${(([...zonesPerLevel.values()].reduce((s, v) => s + v, 0)) / 125).toFixed(1)}`);
+  lines.push(`- **Levels with zones:** ${levelsWithZones}/${MAX_GAME_LEVEL}`);
+  lines.push(`- **Levels without zones:** ${MAX_GAME_LEVEL - levelsWithZones}`);
+  lines.push(`- **Average zones per level:** ${(([...zonesPerLevel.values()].reduce((s, v) => s + v, 0)) / MAX_GAME_LEVEL).toFixed(1)}`);
 
   return lines.join('\n');
 }
@@ -20858,16 +20426,16 @@ export async function getClassIdentityProfile(className: string): Promise<string
   for (const spell of spells.values()) {
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
 
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level < 1 || level > 254) continue;
 
     totalSpells++;
 
     // Check if exclusive to this class
     let isExclusive = true;
-    for (let cid = 1; cid <= 16; cid++) {
+    for (const cid of CLASS_ID_LIST) {
       if (cid === classId) continue;
-      const otherLv = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+      const otherLv = getSpellClassLevel(spell.fields, cid) || 255;
       if (otherLv >= 1 && otherLv <= 254) { isExclusive = false; break; }
     }
     if (isExclusive) exclusiveSpells++;
@@ -20896,8 +20464,8 @@ export async function getClassIdentityProfile(className: string): Promise<string
           const spa = parseInt(parts[1]);
           const base = parseInt(parts[2]) || 0;
           effectsUsed.add(spa);
-          if (spa === 0 && base > 0 && isBen) heals++;
-          if (spa === 0 && base < 0 && !isBen) {
+          if (spaHasSemantic(spa, 'effect:hitPoints') && base > 0 && isBen) heals++;
+          if (spaHasSemantic(spa, 'effect:hitPoints') && base < 0 && !isBen) {
             const dur = parseInt(spell.fields[SF.DURATION_FORMULA]) || 0;
             if (dur > 0) dots++; else nukes++;
           }
@@ -20929,12 +20497,12 @@ export async function getClassIdentityProfile(className: string): Promise<string
     }
   }
 
-  // Base stats at level 125
+  // Base stats at the selected profile cap
   if (baseStats && baseStats.length > 0) {
-    const stats125 = baseStats.filter(s => s.classId === classId && s.level === 125);
+    const stats125 = baseStats.filter(s => s.classId === classId && s.level === MAX_GAME_LEVEL);
     if (stats125.length > 0) {
       const s = stats125[0];
-      lines.push('', '## Base Stats (Level 125)', '');
+      lines.push('', `## Base Stats (Level ${MAX_GAME_LEVEL})`, '');
       lines.push(`- **HP:** ${s.hp.toLocaleString()}`);
       lines.push(`- **Mana:** ${s.mana.toLocaleString()}`);
       lines.push(`- **Endurance:** ${s.endurance.toLocaleString()}`);
@@ -21007,8 +20575,8 @@ export async function getSpellSchoolAnalysis(): Promise<string> {
     const catName = catId === 0 ? 'Uncategorized' : (spellCategories?.get(catId) || `Cat ${catId}`);
     school.categories.set(catName, (school.categories.get(catName) || 0) + 1);
 
-    for (let cid = 1; cid <= 16; cid++) {
-      const lv = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+    for (const cid of CLASS_ID_LIST) {
+      const lv = getSpellClassLevel(spell.fields, cid) || 255;
       if (lv >= 1 && lv <= 254) {
         school.byClass.set(cid, (school.byClass.get(cid) || 0) + 1);
       }
@@ -21063,7 +20631,7 @@ export async function getSpellSchoolAnalysis(): Promise<string> {
   lines.push('## Class School Specialization', '');
   lines.push('| Class | Strongest School | Spells | 2nd School | Spells |');
   lines.push('|-------|-----------------|------:|-----------|------:|');
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const classSchools: { name: string; count: number }[] = [];
     for (const school of sortedSchools) {
       const count = school.byClass.get(cid) || 0;
@@ -21283,7 +20851,7 @@ export async function getClassDefensiveProfile(className: string): Promise<strin
   for (const spell of spells.values()) {
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
 
-    const lv = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]) || 255;
+    const lv = getSpellClassLevel(spell.fields, classId) || 255;
     if (lv < 1 || lv > 254) continue;
 
     const beneficial = spell.fields[SF.BENEFICIAL] === '1';
@@ -21383,12 +20951,12 @@ export async function getClassDefensiveProfile(className: string): Promise<strin
     }
   }
 
-  // AC and base stats at 125
+  // AC and base stats at the selected profile cap
   if (baseStats && baseStats.length > 0) {
-    const stats125 = baseStats.filter(s => s.classId === classId && s.level === 125);
+    const stats125 = baseStats.filter(s => s.classId === classId && s.level === MAX_GAME_LEVEL);
     if (stats125.length > 0) {
       const s = stats125[0];
-      lines.push('', '## Base Defensive Stats (Level 125)', '');
+      lines.push('', `## Base Defensive Stats (Level ${MAX_GAME_LEVEL})`, '');
       lines.push(`- **HP:** ${s.hp.toLocaleString()}`);
       lines.push(`- **HP Regen:** ${s.hpRegen}`);
       lines.push(`- **Mana:** ${s.mana.toLocaleString()}`);
@@ -21397,7 +20965,7 @@ export async function getClassDefensiveProfile(className: string): Promise<strin
   }
 
   if (acMitigation && acMitigation.length > 0) {
-    const ac125 = acMitigation.filter(a => a.classId === classId && a.level === 125);
+    const ac125 = acMitigation.filter(a => a.classId === classId && a.level === MAX_GAME_LEVEL);
     if (ac125.length > 0) {
       const ac = ac125[0];
       lines.push(`- **AC Soft Cap:** ${ac.acCap}`);
@@ -21449,7 +21017,7 @@ export async function getSpellCategoryCooccurrence(): Promise<string> {
 
   // Build per-class category sets
   const classCats = new Map<number, Map<string, number>>();
-  for (let cid = 1; cid <= 16; cid++) classCats.set(cid, new Map());
+  for (const cid of CLASS_ID_LIST) classCats.set(cid, new Map());
 
   for (const spell of spells.values()) {
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
@@ -21457,8 +21025,8 @@ export async function getSpellCategoryCooccurrence(): Promise<string> {
     if (catId === 0) continue;
     const catName = spellCategories?.get(catId) || `Cat ${catId}`;
 
-    for (let cid = 1; cid <= 16; cid++) {
-      const lv = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+    for (const cid of CLASS_ID_LIST) {
+      const lv = getSpellClassLevel(spell.fields, cid) || 255;
       if (lv >= 1 && lv <= 254) {
         const cats = classCats.get(cid)!;
         cats.set(catName, (cats.get(catName) || 0) + 1);
@@ -21485,7 +21053,7 @@ export async function getSpellCategoryCooccurrence(): Promise<string> {
     for (const cat2 of topCats) {
       if (cat1 >= cat2) continue;
       let shared = 0;
-      for (let cid = 1; cid <= 16; cid++) {
+      for (const cid of CLASS_ID_LIST) {
         const cats = classCats.get(cid)!;
         if (cats.has(cat1) && cats.has(cat2)) shared++;
       }
@@ -21501,9 +21069,9 @@ export async function getSpellCategoryCooccurrence(): Promise<string> {
   lines.push('| Category Pair | Classes | Universality |');
   lines.push('|---------------|--------:|:------------|');
   for (const [pair, count] of sortedPairs.slice(0, 25)) {
-    const pct = Math.round(count / 16 * 100);
+    const pct = Math.round(count / CLASS_ID_LIST.length * 100);
     const label = pct === 100 ? 'Universal' : pct >= 75 ? 'Widespread' : pct >= 50 ? 'Common' : 'Specialized';
-    lines.push(`| ${pair} | ${count}/16 | ${label} |`);
+    lines.push(`| ${pair} | ${count}/${CLASS_ID_LIST.length} | ${label} |`);
   }
 
   // Rare pairs (only 1-2 classes)
@@ -21515,13 +21083,13 @@ export async function getSpellCategoryCooccurrence(): Promise<string> {
     for (const [pair, count] of rarePairs.slice(0, 15)) {
       const [cat1, cat2] = pair.split(' + ');
       const which: string[] = [];
-      for (let cid = 1; cid <= 16; cid++) {
+      for (const cid of CLASS_ID_LIST) {
         const cats = classCats.get(cid)!;
         if (cats.has(cat1) && cats.has(cat2)) {
           which.push(CLASS_SHORT[cid] || `C${cid}`);
         }
       }
-      lines.push(`| ${pair} | ${count}/16 | ${which.join(', ')} |`);
+      lines.push(`| ${pair} | ${count}/${CLASS_ID_LIST.length} | ${which.join(', ')} |`);
     }
   }
 
@@ -21529,7 +21097,7 @@ export async function getSpellCategoryCooccurrence(): Promise<string> {
   lines.push('', '## Class Category Diversity', '');
   lines.push('| Class | Categories | Top 3 Categories |');
   lines.push('|-------|----------:|:-----------------|');
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     const cats = classCats.get(cid)!;
     const sortedCats = [...cats.entries()].sort((a, b) => b[1] - a[1]);
     const top3 = sortedCats.slice(0, 3).map(([name, count]) => `${name} (${count})`).join(', ');
@@ -21538,7 +21106,7 @@ export async function getSpellCategoryCooccurrence(): Promise<string> {
 
   // Exclusive categories (only 1 class has them)
   const catToClasses = new Map<string, number[]>();
-  for (let cid = 1; cid <= 16; cid++) {
+  for (const cid of CLASS_ID_LIST) {
     for (const cat of classCats.get(cid)!.keys()) {
       if (!catToClasses.has(cat)) catToClasses.set(cat, []);
       catToClasses.get(cat)!.push(cid);
@@ -21559,7 +21127,7 @@ export async function getSpellCategoryCooccurrence(): Promise<string> {
     }
   }
 
-  lines.push('', `*${topCats.length} top categories analyzed across 16 classes.*`);
+  lines.push('', `*${topCats.length} top categories analyzed across ${CLASS_ID_LIST.length} classes.*`);
   return lines.join('\n');
 }
 
@@ -21600,7 +21168,7 @@ export async function getClassManaProfile(className: string): Promise<string> {
 
   for (const spell of spells.values()) {
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
-    const lv = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]) || 255;
+    const lv = getSpellClassLevel(spell.fields, classId) || 255;
     if (lv < 1 || lv > 254) continue;
 
     const manaCost = parseInt(spell.fields[SF.MANA]) || 0;
@@ -21623,7 +21191,7 @@ export async function getClassManaProfile(className: string): Promise<string> {
   lines.push(`- **Endurance-cost abilities:** ${endSpells.length}`);
 
   // Cost distribution by level bracket
-  const brackets = [1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 125];
+  const brackets = configuredMilestones([1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
   lines.push('', '## Mana Cost by Level Bracket', '');
   lines.push('| Level | Spells | Avg Mana | Max Mana | Pool | Casts at Max |');
   lines.push('|------:|------:|--------:|--------:|-----:|------------:|');
@@ -21715,7 +21283,7 @@ export async function getClassManaProfile(className: string): Promise<string> {
     lines.push('', '## Resource Pool Milestones', '');
     lines.push('| Level | HP | Mana | Endurance | Mana Regen |');
     lines.push('|------:|---:|-----:|----------:|-----------:|');
-    for (const lv of [1, 10, 25, 50, 65, 75, 85, 100, 115, 125]) {
+    for (const lv of configuredMilestones([1, 10, 25, 50, 65, 75, 85, 100, 115])) {
       const stat = baseStats.filter(s => s.classId === classId && s.level === lv);
       if (stat.length > 0) {
         const s = stat[0];
@@ -21937,7 +21505,7 @@ export async function getClassOffensiveProfile(className: string): Promise<strin
   for (const spell of spells.values()) {
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
 
-    const lv = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]) || 255;
+    const lv = getSpellClassLevel(spell.fields, classId) || 255;
     if (lv < 1 || lv > 254) continue;
 
     const beneficial = spell.fields[SF.BENEFICIAL] === '1';
@@ -22113,8 +21681,8 @@ export async function getSpellTargetEffectMatrix(): Promise<string> {
 
     // Check if any class can use it
     let usable = false;
-    for (let cid = 1; cid <= 16; cid++) {
-      const lv = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+    for (const cid of CLASS_ID_LIST) {
+      const lv = getSpellClassLevel(spell.fields, cid) || 255;
       if (lv >= 1 && lv <= 254) { usable = true; break; }
     }
     if (!usable) continue;
@@ -23177,7 +22745,7 @@ export async function getSpellLevelMilestoneGuide(className: string): Promise<st
 
   for (const spell of spells.values()) {
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
-    const lv = parseInt(spell.fields[SF.CLASS_LEVEL_START + classId - 1]) || 255;
+    const lv = getSpellClassLevel(spell.fields, classId) || 255;
     if (lv < 1 || lv > 254) continue;
 
     const beneficial = spell.fields[SF.BENEFICIAL] === '1';
@@ -23246,16 +22814,9 @@ export async function getSpellLevelMilestoneGuide(className: string): Promise<st
 
   // Level bracket summary
   lines.push('', '## Milestones by Level Bracket', '');
-  const brackets = [
-    { name: '1-10', min: 1, max: 10 },
-    { name: '11-20', min: 11, max: 20 },
-    { name: '21-40', min: 21, max: 40 },
-    { name: '41-60', min: 41, max: 60 },
-    { name: '61-75', min: 61, max: 75 },
-    { name: '76-100', min: 76, max: 100 },
-    { name: '101-125', min: 101, max: 125 },
-    { name: '126+', min: 126, max: 999 },
-  ];
+  const brackets = configuredBrackets([
+    [1, 10], [11, 20], [21, 40], [41, 60], [61, 75], [76, 100], [101, Number.MAX_SAFE_INTEGER],
+  ]).map(([min, max]) => ({ name: `${min}-${max}`, min, max }));
 
   for (const bracket of brackets) {
     const bracketMilestones = milestones.filter(m => m.level >= bracket.min && m.level <= bracket.max);
@@ -23702,8 +23263,8 @@ export async function getSpellRecastTimerAnalysis(): Promise<string> {
 
     // Find min class level
     let minLevel = 255;
-    for (let c = 0; c < 16; c++) {
-      const lv = parseInt(spell.fields[SF.CLASS_LEVEL_START + c]) || 255;
+    for (let c = 0; c < CLASS_ID_LIST.length; c++) {
+      const lv = getSpellClassLevel(spell.fields, CLASS_ID_LIST[c]) || 255;
       if (lv > 0 && lv < minLevel) minLevel = lv;
     }
 
@@ -23898,7 +23459,7 @@ export async function getSkillCapProgressionAnalysis(className: string): Promise
   const topCombat = skillMaxCaps.filter(s => s.category === 'Combat').slice(0, 5);
   if (topCombat.length > 0) {
     lines.push('', '## Top Combat Skill Growth', '');
-    const levels = [1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+    const levels = configuredMilestones([1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
     const header = ['Level', ...topCombat.map(s => s.name)];
     lines.push(`| ${header.join(' | ')} |`);
     lines.push(`|${header.map(() => '------:').join('|')}|`);
@@ -23950,7 +23511,7 @@ export async function getBaseStatGrowthCurveAnalysis(className: string): Promise
   classStats.sort((a, b) => a.level - b.level);
 
   // Milestone levels
-  const milestones = [1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120, 125];
+  const milestones = configuredMilestones([1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120]);
   const getStatAtLevel = (level: number): BaseStatEntry | undefined =>
     classStats.find(e => e.level === level) || classStats.filter(e => e.level <= level).pop();
 
@@ -23979,7 +23540,7 @@ export async function getBaseStatGrowthCurveAnalysis(className: string): Promise
   lines.push('', '## Growth Rates (Per 10 Levels)', '');
   lines.push('| Range | HP Growth | Mana Growth | End Growth |');
   lines.push('|:------|----------:|------------:|-----------:|');
-  const growthLevels = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+  const growthLevels = configuredMilestones([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]);
   for (let i = 1; i < growthLevels.length; i++) {
     const prev = getStatAtLevel(growthLevels[i - 1]);
     const curr = getStatAtLevel(growthLevels[i]);
@@ -23991,13 +23552,13 @@ export async function getBaseStatGrowthCurveAnalysis(className: string): Promise
     }
   }
 
-  // Class comparison at level 100
-  lines.push('', '## Class Comparison at Level 100', '');
+  // Compare classes at a level valid for this profile.
+  lines.push('', `## Class Comparison at Level ${PROFILE_REFERENCE_LEVEL}`, '');
   lines.push('| Class | HP | Mana | Endurance | HP Regen |');
   lines.push('|:------|---:|-----:|----------:|---------:|');
   const allClasses: { classId: number; name: string; hp: number; mana: number; end: number; hpRegen: number }[] = [];
-  for (let c = 1; c <= 16; c++) {
-    const stat = baseStats.find(e => e.classId === c && e.level === 100);
+  for (const c of CLASS_ID_LIST) {
+    const stat = baseStats.find(e => e.classId === c && e.level === PROFILE_REFERENCE_LEVEL);
     if (stat) {
       allClasses.push({ classId: c, name: CLASS_IDS[c] || `Class ${c}`, hp: stat.hp, mana: stat.mana, end: stat.endurance, hpRegen: stat.hpRegen });
     }
@@ -24142,6 +23703,8 @@ interface DataSnapshotSystem {
 
 interface DataSnapshot {
   version: number;
+  profileId: string;
+  schemaSignature: string;
   timestamp: string;
   eqPath: string;
   files: Record<string, { size: number; mtime: string }>;
@@ -24149,7 +23712,7 @@ interface DataSnapshot {
 }
 
 const SNAPSHOT_FILE = '.eq-mcp-snapshot.json';
-const SNAPSHOT_VERSION = 1;
+const SNAPSHOT_VERSION = LOCAL_DATA_SNAPSHOT_VERSION;
 
 // Tracked game files (relative to EQ install dir)
 const TRACKED_FILES = [
@@ -24198,23 +23761,29 @@ async function gatherCurrentState(): Promise<{ files: Record<string, { size: num
 
   // Load all data systems
   await loadSpells();
-  await loadZones();
-  await loadFactions();
-  await loadAchievements();
-  await loadAchievementCategories();
-  await loadAAAbilities();
-  await loadOverseerMinions();
-  await loadOverseerQuests();
-  await loadMercenaries();
-  await loadSkillCaps();
-  await loadBaseStats();
-  await loadGameStrings();
-  await loadGameEvents();
-  await loadTributes();
-  await loadLore();
-  await loadCombatAbilities();
-  await loadSpellDescriptions();
-  await loadPlayerCustomization();
+  if (isLocalCapabilityEnabled('zones')) await loadZones();
+  if (isLocalCapabilityEnabled('factions')) await loadFactions();
+  if (isLocalCapabilityEnabled('achievements')) {
+    await loadAchievements();
+    await loadAchievementCategories();
+  }
+  if (isLocalCapabilityEnabled('alternateAdvancement')) await loadAAAbilities();
+  if (isLocalCapabilityEnabled('overseer')) {
+    await loadOverseerMinions();
+    await loadOverseerQuests();
+  }
+  if (isLocalCapabilityEnabled('mercenaries')) await loadMercenaries();
+  if (isLocalCapabilityEnabled('skillCaps')) await loadSkillCaps();
+  if (isLocalCapabilityEnabled('baseStats')) await loadBaseStats();
+  if (isLocalCapabilityEnabled('strings')) {
+    await loadGameStrings();
+    await loadGameEvents();
+    await loadTributes();
+    await loadSpellDescriptions();
+  }
+  if (isLocalCapabilityEnabled('lore')) await loadLore();
+  if (isLocalCapabilityEnabled('combatAbilities')) await loadCombatAbilities();
+  if (isLocalCapabilityEnabled('drakkin')) await loadPlayerCustomization();
 
   const systems: Record<string, DataSnapshotSystem> = {};
 
@@ -24325,6 +23894,10 @@ async function loadSnapshot(): Promise<DataSnapshot | null> {
   }
 }
 
+function snapshotCompatibilityIssue(snapshot: DataSnapshot): string | undefined {
+  return getSnapshotCompatibilityIssue(snapshot, CURRENT_PROFILE.id, LOCAL_DATA_CONTEXT.diagnostics.schemaSignature);
+}
+
 // Tool 252: Save data snapshot
 export async function saveDataSnapshot(): Promise<string> {
   if (!isGameDataAvailable()) return 'EQ game data not available.';
@@ -24333,6 +23906,8 @@ export async function saveDataSnapshot(): Promise<string> {
 
   const snapshot: DataSnapshot = {
     version: SNAPSHOT_VERSION,
+    profileId: CURRENT_PROFILE.id,
+    schemaSignature: LOCAL_DATA_CONTEXT.diagnostics.schemaSignature,
     timestamp: new Date().toISOString(),
     eqPath: EQ_GAME_PATH,
     files,
@@ -24344,6 +23919,8 @@ export async function saveDataSnapshot(): Promise<string> {
 
   const lines: string[] = ['# Data Snapshot Saved', ''];
   lines.push(`**Timestamp:** ${snapshot.timestamp}`);
+  lines.push(`**Profile:** ${snapshot.profileId}`);
+  lines.push(`**Schema Signature:** ${snapshot.schemaSignature}`);
   lines.push(`**Location:** ${snapshotPath()}`);
   lines.push(`**Size:** ${(json.length / 1024).toFixed(1)} KB`);
   lines.push('', '## Captured Systems', '');
@@ -24370,6 +23947,8 @@ export async function getDataUpdateSummary(): Promise<string> {
   if (!saved) {
     return 'No saved snapshot found. Run `save_data_snapshot` first to create a baseline, then run this tool after a game update to see what changed.';
   }
+  const compatibilityIssue = snapshotCompatibilityIssue(saved);
+  if (compatibilityIssue) return compatibilityIssue;
 
   const { files: currentFiles, systems: currentSystems } = await gatherCurrentState();
 
@@ -24464,6 +24043,8 @@ export async function getDataUpdateDetail(systemName: string): Promise<string> {
   if (!saved) {
     return 'No saved snapshot found. Run `save_data_snapshot` first.';
   }
+  const compatibilityIssue = snapshotCompatibilityIssue(saved);
+  if (compatibilityIssue) return compatibilityIssue;
 
   const { systems: currentSystems } = await gatherCurrentState();
 
@@ -24734,8 +24315,8 @@ export async function getCombatAbilityClassAnalysis(): Promise<string> {
       const spell = spellNameMap.get(name.toLowerCase());
       if (spell) {
         matchedToSpells++;
-        for (let c = 0; c < 16; c++) {
-          const lv = parseInt(spell.fields[SF.CLASS_LEVEL_START + c]) || 255;
+        for (let c = 0; c < CLASS_ID_LIST.length; c++) {
+          const lv = getSpellClassLevel(spell.fields, CLASS_ID_LIST[c]) || 255;
           if (lv > 0 && lv < 255) {
             classAbilityCounts.set(c + 1, (classAbilityCounts.get(c + 1) || 0) + 1);
           }
@@ -24826,8 +24407,8 @@ export async function getSpellRequirementClassBreakdown(): Promise<string> {
     if (!spell) continue;
 
     const spellClasses: number[] = [];
-    for (let i = 1; i <= 16; i++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + i - 1]) || 255;
+    for (const i of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, i) || 255;
       if (level > 0 && level < 255) spellClasses.push(i);
     }
 
@@ -24892,19 +24473,22 @@ export async function getSpellRequirementClassBreakdown(): Promise<string> {
   // Requirement density by level range
   lines.push('', '## Requirement Density by Min Level', '');
   const levelBuckets: Record<string, number> = {};
+  const requirementLevelBrackets = configuredBrackets([
+    [1, 10], [11, 30], [31, 60], [61, 85], [86, 100], [101, 115], [116, Number.MAX_SAFE_INTEGER],
+  ]);
   for (const [assocId, reqs] of spellRequirements) {
     const spell = spells?.get(assocId);
     if (!spell) continue;
     let minLevel = 255;
-    for (let i = 1; i <= 16; i++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + i - 1]) || 255;
+    for (const i of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, i) || 255;
       if (level > 0 && level < minLevel) minLevel = level;
     }
     if (minLevel >= 255) continue;
-    const bucket = minLevel <= 10 ? '1-10' : minLevel <= 30 ? '11-30' : minLevel <= 60 ? '31-60' : minLevel <= 85 ? '61-85' : minLevel <= 100 ? '86-100' : minLevel <= 115 ? '101-115' : '116+';
+    const bucket = levelBracketLabel(minLevel, requirementLevelBrackets);
     levelBuckets[bucket] = (levelBuckets[bucket] || 0) + 1;
   }
-  const bucketOrder = ['1-10', '11-30', '31-60', '61-85', '86-100', '101-115', '116+'];
+  const bucketOrder = requirementLevelBrackets.map(([min, max]) => `${min}-${max}`);
   for (const bucket of bucketOrder) {
     if (levelBuckets[bucket]) lines.push(`- **Level ${bucket}:** ${levelBuckets[bucket]} spells with requirements`);
   }
@@ -25025,8 +24609,8 @@ export async function getSpellStackingConflictAnalysis(): Promise<string> {
 
     // Find which classes can cast this spell
     const spellClasses: number[] = [];
-    for (let i = 1; i <= 16; i++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + i - 1]) || 255;
+    for (const i of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, i) || 255;
       if (level > 0 && level < 255) spellClasses.push(i);
     }
     if (spellClasses.length === 0) continue;
@@ -25336,7 +24920,7 @@ export async function getClassSpellLevelGapAnalysis(className: string): Promise<
   // Collect all spells for this class by level
   const spellsByLevel: Record<number, { id: number; name: string; category: string }[]> = {};
   for (const [spellId, spell] of spells) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+    const level = getSpellClassLevel(spell.fields, cid) || 255;
     if (level <= 0 || level >= 255) continue;
     if (!spellsByLevel[level]) spellsByLevel[level] = [];
     const catId = parseInt(spell.fields[SF.CATEGORY]) || 0;
@@ -25381,11 +24965,10 @@ export async function getClassSpellLevelGapAnalysis(className: string): Promise<
 
   // Spell density by level range
   lines.push('', '## Spell Density by Level Range', '');
-  const ranges: [string, number, number][] = [
-    ['1-10', 1, 10], ['11-20', 11, 20], ['21-30', 21, 30], ['31-40', 31, 40],
-    ['41-50', 41, 50], ['51-60', 51, 60], ['61-70', 61, 70], ['71-80', 71, 80],
-    ['81-90', 81, 90], ['91-100', 91, 100], ['101-110', 101, 110], ['111-120', 111, 120], ['121-130', 121, 130],
-  ];
+  const ranges: [string, number, number][] = configuredBrackets([
+    [1, 10], [11, 20], [21, 30], [31, 40], [41, 50], [51, 60], [61, 70],
+    [71, 80], [81, 90], [91, 100], [101, 110], [111, 120], [121, Number.MAX_SAFE_INTEGER],
+  ]).map(([lo, hi]) => [`${lo}-${hi}`, lo, hi]);
   lines.push('| Level Range | Spells | Bar |');
   lines.push('|:------------|-------:|:----|');
   let maxCount = 0;
@@ -25537,8 +25120,8 @@ export async function getSpellSubcategoryDepthAnalysis(): Promise<string> {
 
     if (!subClassCounts.has(subName)) subClassCounts.set(subName, new Set());
 
-    for (let i = 1; i <= 16; i++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + i - 1]) || 255;
+    for (const i of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, i) || 255;
       if (level > 0 && level < 255) {
         subClassCounts.get(subName)!.add(i);
         if (!classSubCounts.has(i)) classSubCounts.set(i, new Map());
@@ -25604,7 +25187,7 @@ export async function getSpellSubcategoryDepthAnalysis(): Promise<string> {
   lines.push('', '## Class Specialization (Top Subcategory per Class)', '');
   lines.push('| Class | Top Subcategory | Spells in Sub | % of Class |');
   lines.push('|:------|:----------------|-------------:|----------:|');
-  for (let i = 1; i <= 16; i++) {
+  for (const i of CLASS_ID_LIST) {
     const m = classSubCounts.get(i);
     if (!m) continue;
     const total = [...m.values()].reduce((s, v) => s + v, 0);
@@ -25645,7 +25228,7 @@ export async function getSkillCapCrossClassComparison(skillName: string): Promis
 
   const sName = SKILL_NAMES[targetSkillId];
   const lines = [`# Skill Cap Cross-Class Comparison — ${sName}`, ''];
-  lines.push(`*Compares ${sName} skill cap progression across all 16 classes.*`, '');
+  lines.push(`*Compares ${sName} skill cap progression across all ${CLASS_ID_LIST.length} classes.*`, '');
 
   // Gather data per class for this skill
   const classData: Record<number, { maxCap: number; levels: { level: number; cap: number }[] }> = {};
@@ -25681,7 +25264,7 @@ export async function getSkillCapCrossClassComparison(skillName: string): Promis
   }
 
   // Progression at milestone levels
-  const milestones = [1, 10, 20, 30, 40, 50, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120, 125, 130];
+  const milestones = configuredMilestones([1, 10, 20, 30, 40, 50, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120]);
   lines.push('', '## Progression at Milestone Levels', '');
   const header = ['| Level |', ...sortedClasses.map(c => ` ${CLASS_IDS[c]} |`)].join('');
   const divider = ['|------:|', ...sortedClasses.map(() => '-------:|')].join('');
@@ -25747,7 +25330,7 @@ export async function getSpellManaEfficiencyAnalysis(className: string): Promise
   const classSpells: { id: number; name: string; level: number; mana: number; castTime: number; beneficial: boolean; category: string }[] = [];
   for (const [spellId, spell] of spells) {
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+    const level = getSpellClassLevel(spell.fields, cid) || 255;
     if (level <= 0 || level >= 255) continue;
     const mana = parseInt(spell.fields[SF.MANA]) || 0;
     if (mana <= 0) continue;
@@ -25791,10 +25374,10 @@ export async function getSpellManaEfficiencyAnalysis(className: string): Promise
   }
 
   // Cheapest spells at high levels
-  const highLevel = classSpells.filter(sp => sp.level >= 100);
+  const highLevel = classSpells.filter(sp => sp.level >= PROFILE_ENDGAME_LEVEL);
   if (highLevel.length > 0) {
     const cheapHigh = [...highLevel].sort((a, b) => a.mana - b.mana);
-    lines.push('', '## Cheapest Spells at Level 100+ (Top 15)', '');
+    lines.push('', `## Cheapest Spells at Level ${PROFILE_ENDGAME_LEVEL}+ (Top 15)`, '');
     lines.push('| Spell | Level | Mana | Cast (s) | Type |');
     lines.push('|:------|------:|-----:|---------:|:-----|');
     for (const sp of cheapHigh.slice(0, 15)) {
@@ -25808,10 +25391,9 @@ export async function getSpellManaEfficiencyAnalysis(className: string): Promise
   lines.push('', '## Average Mana Cost by Level Range', '');
   lines.push('| Level Range | Avg Mana | Spell Count | Max Mana |');
   lines.push('|:------------|--------:|-----------:|---------:|');
-  const levelRanges: [string, number, number][] = [
-    ['1-20', 1, 20], ['21-40', 21, 40], ['41-60', 41, 60], ['61-80', 61, 80],
-    ['81-100', 81, 100], ['101-115', 101, 115], ['116-130', 116, 130],
-  ];
+  const levelRanges: [string, number, number][] = configuredBrackets([
+    [1, 20], [21, 40], [41, 60], [61, 80], [81, 100], [101, 115], [116, Number.MAX_SAFE_INTEGER],
+  ]).map(([lo, hi]) => [`${lo}-${hi}`, lo, hi]);
   for (const [label, lo, hi] of levelRanges) {
     const inRange = classSpells.filter(sp => sp.level >= lo && sp.level <= hi);
     if (inRange.length === 0) continue;
@@ -26056,10 +25638,10 @@ export async function getClassBuffDebuffRatio(): Promise<string> {
   if (!spells) return 'Spell data not available.';
 
   const lines = ['# Class Beneficial/Detrimental Spell Ratio', ''];
-  lines.push('*Compares the balance of beneficial vs detrimental spells across all 16 classes.*', '');
+  lines.push(`*Compares the balance of beneficial vs detrimental spells across all ${CLASS_ID_LIST.length} classes.*`, '');
 
   const classStats: Record<number, { beneficial: number; detrimental: number; total: number; byTarget: Record<string, { ben: number; det: number }> }> = {};
-  for (let i = 1; i <= 16; i++) classStats[i] = { beneficial: 0, detrimental: 0, total: 0, byTarget: {} };
+  for (const i of CLASS_ID_LIST) classStats[i] = { beneficial: 0, detrimental: 0, total: 0, byTarget: {} };
 
   for (const [, spell] of spells) {
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
@@ -26067,8 +25649,8 @@ export async function getClassBuffDebuffRatio(): Promise<string> {
     const targetType = parseInt(spell.fields[SF.TARGET_TYPE]) || 0;
     const targetName = TARGET_TYPES[targetType] || `Type ${targetType}`;
 
-    for (let i = 1; i <= 16; i++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + i - 1]) || 255;
+    for (const i of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, i) || 255;
       if (level <= 0 || level >= 255) continue;
       classStats[i].total++;
       if (beneficial) classStats[i].beneficial++;
@@ -26128,7 +25710,7 @@ export async function getClassBuffDebuffRatio(): Promise<string> {
     lines.push(`| ${tgt} | ${counts.ben} | ${counts.det} | ${counts.ben + counts.det} |`);
   }
 
-  lines.push('', '*Beneficial/detrimental ratio analyzed across all 16 classes.*');
+  lines.push('', `*Beneficial/detrimental ratio analyzed across all ${CLASS_ID_LIST.length} classes.*`);
   return lines.join('\n');
 }
 
@@ -26154,8 +25736,8 @@ export async function getSpellRecourseChainAnalysis(): Promise<string> {
     if (!recourseSpell) continue;
 
     const classes: number[] = [];
-    for (let i = 1; i <= 16; i++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + i - 1]) || 255;
+    for (const i of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, i) || 255;
       if (level > 0 && level < 255) classes.push(i);
     }
 
@@ -26217,7 +25799,7 @@ export async function getSpellRecourseChainAnalysis(): Promise<string> {
     let classTotal = 0;
     for (const [, spell] of spells) {
       if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + parseInt(cid) - 1]) || 255;
+      const level = getSpellClassLevel(spell.fields, parseInt(cid)) || 255;
       if (level > 0 && level < 255) classTotal++;
     }
     const pct = classTotal > 0 ? ((count / classTotal) * 100).toFixed(1) : '0';
@@ -26357,7 +25939,7 @@ export async function getSpellEnduranceCostAnalysis(className: string): Promise<
   const endSpells: { id: number; name: string; level: number; endurance: number; mana: number; castTime: number; category: string }[] = [];
   for (const [spellId, spell] of spells) {
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+    const level = getSpellClassLevel(spell.fields, cid) || 255;
     if (level <= 0 || level >= 255) continue;
     const endurance = parseInt(spell.fields[SF.ENDURANCE]) || 0;
     if (endurance <= 0) continue;
@@ -26404,10 +25986,9 @@ export async function getSpellEnduranceCostAnalysis(className: string): Promise<
   lines.push('', '## Average Endurance Cost by Level Range', '');
   lines.push('| Level Range | Avg End | Count | Max End |');
   lines.push('|:------------|--------:|------:|--------:|');
-  const ranges: [string, number, number][] = [
-    ['1-30', 1, 30], ['31-60', 31, 60], ['61-80', 61, 80],
-    ['81-100', 81, 100], ['101-115', 101, 115], ['116-130', 116, 130],
-  ];
+  const ranges: [string, number, number][] = configuredBrackets([
+    [1, 30], [31, 60], [61, 80], [81, 100], [101, 115], [116, Number.MAX_SAFE_INTEGER],
+  ]).map(([lo, hi]) => [`${lo}-${hi}`, lo, hi]);
   for (const [label, lo, hi] of ranges) {
     const inRange = endSpells.filter(sp => sp.level >= lo && sp.level <= hi);
     if (inRange.length === 0) continue;
@@ -26443,10 +26024,10 @@ export async function getClassSpellBookSizeComparison(): Promise<string> {
   if (!spells) return 'Spell data not available.';
 
   const lines = ['# Class Spell Book Size Comparison', ''];
-  lines.push('*Compares total spell counts, beneficial/detrimental ratios, and category diversity across all 16 classes.*', '');
+  lines.push(`*Compares total spell counts, beneficial/detrimental ratios, and category diversity across all ${CLASS_ID_LIST.length} classes.*`, '');
 
   const classData: Record<number, { total: number; beneficial: number; detrimental: number; categories: Set<string>; maxLevel: number; byLevel: Record<number, number> }> = {};
-  for (let i = 1; i <= 16; i++) classData[i] = { total: 0, beneficial: 0, detrimental: 0, categories: new Set(), maxLevel: 0, byLevel: {} };
+  for (const i of CLASS_ID_LIST) classData[i] = { total: 0, beneficial: 0, detrimental: 0, categories: new Set(), maxLevel: 0, byLevel: {} };
 
   for (const [, spell] of spells) {
     if (spell.name === 'UNKNOWN DB STR' || spell.name.startsWith('*')) continue;
@@ -26454,8 +26035,8 @@ export async function getClassSpellBookSizeComparison(): Promise<string> {
     const cat = spellCategories?.get(catId) || 'Unknown';
     const beneficial = spell.fields[SF.BENEFICIAL] === '1';
 
-    for (let i = 1; i <= 16; i++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + i - 1]) || 255;
+    for (const i of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, i) || 255;
       if (level <= 0 || level >= 255) continue;
       classData[i].total++;
       if (beneficial) classData[i].beneficial++;
@@ -26510,7 +26091,7 @@ export async function getClassSpellBookSizeComparison(): Promise<string> {
     lines.push(`| ${CLASS_IDS[parseInt(cid)]} | ${data.categories.size} | ${spellsPerCat} |`);
   }
 
-  lines.push('', '*Spell book sizes compared across all 16 classes.*');
+  lines.push('', `*Spell book sizes compared across all ${CLASS_ID_LIST.length} classes.*`);
   return lines.join('\n');
 }
 
@@ -26527,8 +26108,8 @@ export async function getZoneLevelOverlapAnalysis(): Promise<string> {
   const zoneList: { id: number; name: string; min: number; max: number; span: number }[] = [];
 
   for (const [id, zone] of zones) {
-    if (zone.levelMin <= 0 || zone.levelMax <= 0) continue;
-    const effectiveMax = Math.min(zone.levelMax, 130);
+    if (zone.levelMin <= 0 || zone.levelMax <= 0 || zone.levelMin > MAX_GAME_LEVEL) continue;
+    const effectiveMax = Math.min(zone.levelMax, MAX_GAME_LEVEL);
     const span = effectiveMax - zone.levelMin + 1;
     zoneList.push({ id, name: zone.name, min: zone.levelMin, max: effectiveMax, span });
     for (let lvl = zone.levelMin; lvl <= effectiveMax; lvl++) {
@@ -26551,7 +26132,7 @@ export async function getZoneLevelOverlapAnalysis(): Promise<string> {
   for (const lvl of levels) {
     if (levelZones[lvl].length > maxChoices) maxChoices = levelZones[lvl].length;
   }
-  for (let lvl = 1; lvl <= 130; lvl += 5) {
+  for (let lvl = 1; lvl <= MAX_GAME_LEVEL; lvl += 5) {
     const choices = levelZones[lvl]?.length || 0;
     const barLen = maxChoices > 0 ? Math.round((choices / maxChoices) * 30) : 0;
     lines.push(`| ${lvl} | ${choices} | ${'█'.repeat(barLen)} |`);
@@ -26572,7 +26153,7 @@ export async function getZoneLevelOverlapAnalysis(): Promise<string> {
   lines.push('', '## Leveling Bottlenecks (Fewest Choices)', '');
   lines.push('| Level | Zones |');
   lines.push('|------:|:------|');
-  const sortedAsc = levels.filter(l => l <= 130).sort((a, b) => (levelZones[a]?.length || 0) - (levelZones[b]?.length || 0));
+  const sortedAsc = levels.filter(l => l <= MAX_GAME_LEVEL).sort((a, b) => (levelZones[a]?.length || 0) - (levelZones[b]?.length || 0));
   for (const lvl of sortedAsc.slice(0, 10)) {
     const names = levelZones[lvl].map(z => z.name).join(', ');
     lines.push(`| ${lvl} | ${names} |`);
@@ -26630,16 +26211,14 @@ export async function getClassCrowdControlProfile(className: string): Promise<st
   const classIndex = classId - 1;
   const classFullName = CLASS_IDS[classId];
 
-  const CC_SPAS: Record<number, string> = {
-    21: 'Stun', 22: 'Charm', 23: 'Fear', 31: 'Snare',
-    58: 'Spin Stun', 74: 'Mesmerize', 76: 'Calm/Pacify',
-    94: 'Spin Target', 99: 'Root',
-  };
+  const CC_SPAS: Record<number, string> = Object.fromEntries(
+    [...spaIdsWithSemantic('role:control')].map(spa => [spa, SPA_NAMES[spa] || `SPA ${spa}`])
+  );
 
   const ccSpells: { name: string; level: number; types: string[]; targetType: string; resistType: string; duration: number }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -26708,14 +26287,9 @@ export async function getClassCrowdControlProfile(className: string): Promise<st
   }
 
   lines.push('', '## CC Availability by Level Range', '');
-  const ranges = [
-    { label: '1-30', min: 1, max: 30 },
-    { label: '31-60', min: 31, max: 60 },
-    { label: '61-80', min: 61, max: 80 },
-    { label: '81-100', min: 81, max: 100 },
-    { label: '101-115', min: 101, max: 115 },
-    { label: '116+', min: 116, max: 999 },
-  ];
+  const ranges = configuredBrackets([
+    [1, 30], [31, 60], [61, 80], [81, 100], [101, 115], [116, Number.MAX_SAFE_INTEGER],
+  ]).map(([min, max]) => ({ label: `${min}-${max}`, min, max }));
   lines.push('| Level Range | Total CC | Types Available |');
   lines.push('|:------------|--------:|:----------------|');
   for (const r of ranges) {
@@ -26769,7 +26343,7 @@ export async function getClassEmergencyAbilityAnalysis(className: string): Promi
   const emergencySpells: { name: string; level: number; categories: string[]; mana: number; castTime: number; recast: number }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -26929,7 +26503,7 @@ export async function getClassUtilitySpellComparison(): Promise<string> {
     if (matchedCategories.length === 0) continue;
 
     for (const cid of classIds) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
       if (level <= 0 || level >= 255) continue;
       for (const cat of matchedCategories) {
         classUtility[cid][cat] = (classUtility[cid][cat] || 0) + 1;
@@ -26938,7 +26512,7 @@ export async function getClassUtilitySpellComparison(): Promise<string> {
   }
 
   const lines = ['# Cross-Class Utility Spell Comparison', ''];
-  lines.push('*Compares utility spell availability across all 16 classes.*', '');
+  lines.push(`*Compares utility spell availability across all ${CLASS_ID_LIST.length} classes.*`, '');
 
   const categories = Object.keys(UTILITY_SPAS).sort((a, b) => {
     const aTotal = classIds.reduce((sum, cid) => sum + (classUtility[cid][a] || 0), 0);
@@ -26988,11 +26562,11 @@ export async function getClassUtilitySpellComparison(): Promise<string> {
   for (const cat of categories) {
     const classesWithCat = classIds.filter(cid => (classUtility[cid][cat] || 0) > 0);
     if (classesWithCat.length >= 12) {
-      lines.push(`- **${cat}:** ${classesWithCat.length}/16 classes`);
+      lines.push(`- **${cat}:** ${classesWithCat.length}/${CLASS_ID_LIST.length} classes`);
     }
   }
 
-  lines.push('', `*${categories.length} utility categories compared across 16 classes.*`);
+  lines.push('', `*${categories.length} utility categories compared across ${CLASS_ID_LIST.length} classes.*`);
   return lines.join('\n');
 }
 
@@ -27014,7 +26588,7 @@ export async function getClassDoTProfile(className: string): Promise<string> {
   const dots: { name: string; level: number; totalDmg: number; durationTicks: number; resistType: string; targetType: string; mana: number; category: string; slots: { spa: number; base: number }[] }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     if (spell.fields[SF.BENEFICIAL] === '1') continue; // only detrimental
 
@@ -27130,14 +26704,9 @@ export async function getClassDoTProfile(className: string): Promise<string> {
 
   // Level distribution
   lines.push('', '## DoT Level Distribution', '');
-  const lvlRanges = [
-    { label: '1-30', min: 1, max: 30 },
-    { label: '31-60', min: 31, max: 60 },
-    { label: '61-80', min: 61, max: 80 },
-    { label: '81-100', min: 81, max: 100 },
-    { label: '101-115', min: 101, max: 115 },
-    { label: '116+', min: 116, max: 999 },
-  ];
+  const lvlRanges = configuredBrackets([
+    [1, 30], [31, 60], [61, 80], [81, 100], [101, 115], [116, Number.MAX_SAFE_INTEGER],
+  ]).map(([min, max]) => ({ label: `${min}-${max}`, min, max }));
   lines.push('| Level Range | Count | Avg Total Dmg | Max Total Dmg |');
   lines.push('|:------------|------:|--------------:|--------------:|');
   for (const r of lvlRanges) {
@@ -27170,7 +26739,7 @@ export async function getClassDirectDamageProfile(className: string): Promise<st
   const dds: { name: string; level: number; damage: number; castTime: number; recast: number; mana: number; resistType: string; targetType: string; category: string }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     if (spell.fields[SF.BENEFICIAL] === '1') continue;
 
@@ -27297,14 +26866,9 @@ export async function getClassDirectDamageProfile(className: string): Promise<st
 
   // Level distribution
   lines.push('', '## DD Level Distribution', '');
-  const lvlRanges = [
-    { label: '1-30', min: 1, max: 30 },
-    { label: '31-60', min: 31, max: 60 },
-    { label: '61-80', min: 61, max: 80 },
-    { label: '81-100', min: 81, max: 100 },
-    { label: '101-115', min: 101, max: 115 },
-    { label: '116+', min: 116, max: 999 },
-  ];
+  const lvlRanges = configuredBrackets([
+    [1, 30], [31, 60], [61, 80], [81, 100], [101, 115], [116, Number.MAX_SAFE_INTEGER],
+  ]).map(([min, max]) => ({ label: `${min}-${max}`, min, max }));
   lines.push('| Level Range | Count | Avg Damage | Max Damage |');
   lines.push('|:------------|------:|-----------:|-----------:|');
   for (const r of lvlRanges) {
@@ -27342,7 +26906,7 @@ export async function getSpellProcEffectAnalysis(className: string): Promise<str
   const procSpells: { name: string; level: number; procTypes: string[]; procSpellIds: number[]; beneficial: boolean; mana: number; duration: number; targetType: string }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -27438,14 +27002,9 @@ export async function getSpellProcEffectAnalysis(className: string): Promise<str
 
   // Level distribution
   lines.push('', '## Proc Availability by Level Range', '');
-  const ranges = [
-    { label: '1-30', min: 1, max: 30 },
-    { label: '31-60', min: 31, max: 60 },
-    { label: '61-80', min: 61, max: 80 },
-    { label: '81-100', min: 81, max: 100 },
-    { label: '101-115', min: 101, max: 115 },
-    { label: '116+', min: 116, max: 999 },
-  ];
+  const ranges = configuredBrackets([
+    [1, 30], [31, 60], [61, 80], [81, 100], [101, 115], [116, Number.MAX_SAFE_INTEGER],
+  ]).map(([min, max]) => ({ label: `${min}-${max}`, min, max }));
   lines.push('| Level Range | Total Procs | Types |');
   lines.push('|:------------|----------:|:------|');
   for (const r of ranges) {
@@ -27516,7 +27075,7 @@ export async function getClassDebuffProfile(className: string): Promise<string> 
   const debuffs: { name: string; level: number; categories: string[]; resistType: string; targetType: string; duration: number; mana: number }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     if (spell.fields[SF.BENEFICIAL] === '1') continue; // only detrimental
 
@@ -27632,7 +27191,7 @@ export async function getClassSelfBuffProfile(className: string): Promise<string
   const selfBuffs: { name: string; level: number; effects: string[]; duration: number; mana: number; category: string }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     if (spell.fields[SF.BENEFICIAL] !== '1') continue; // only beneficial
     const targetTypeId = parseInt(spell.fields[SF.TARGET_TYPE]) || 0;
@@ -27779,7 +27338,7 @@ export async function getSpellSlowHasteComparison(): Promise<string> {
     }
 
     for (const cid of classIds) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
       if (level <= 0 || level >= 255) continue;
 
       const resistTypeId = parseInt(spell.fields[SF.RESIST_TYPE]) || 0;
@@ -27806,7 +27365,7 @@ export async function getSpellSlowHasteComparison(): Promise<string> {
   }
 
   const lines = ['# Cross-Class Slow & Haste Comparison', ''];
-  lines.push('*Compares slow (attack speed reduction) and haste (attack speed increase) spells across all 16 classes.*', '');
+  lines.push(`*Compares slow (attack speed reduction) and haste (attack speed increase) spells across all ${CLASS_ID_LIST.length} classes.*`, '');
 
   // Summary matrix
   lines.push('## Slow/Haste Summary', '');
@@ -27874,7 +27433,7 @@ export async function getSpellSlowHasteComparison(): Promise<string> {
     lines.push(noHaste.map(cid => CLASS_IDS[cid]).join(', '));
   }
 
-  lines.push('', `*Slow and haste spells compared across 16 classes.*`);
+  lines.push('', `*Slow and haste spells compared across ${CLASS_ID_LIST.length} classes.*`);
   return lines.join('\n');
 }
 
@@ -27902,7 +27461,7 @@ export async function getClassTauntAggroProfile(className: string): Promise<stri
   const aggroSpells: { name: string; level: number; effects: { spa: string; value: number }[]; castTime: number; recast: number; mana: number; targetType: string; beneficial: boolean }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -28048,7 +27607,7 @@ export async function getSpellIllusionAnalysis(className: string): Promise<strin
   const illusionSpells: { name: string; level: number; illusionId: number; duration: number; mana: number; targetType: string; category: string }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -28177,7 +27736,7 @@ export async function getSpellCastTimeDistribution(className: string): Promise<s
   const castTimes: { name: string; level: number; castTime: number; recovery: number; recast: number; beneficial: boolean; mana: number }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const castTime = parseInt(spell.fields[SF.CAST_TIME]) || 0;
@@ -28267,14 +27826,9 @@ export async function getSpellCastTimeDistribution(className: string): Promise<s
 
   // Cast time trends by level
   lines.push('', '## Average Cast Time by Level Range', '');
-  const lvlRanges = [
-    { label: '1-30', min: 1, max: 30 },
-    { label: '31-60', min: 31, max: 60 },
-    { label: '61-80', min: 61, max: 80 },
-    { label: '81-100', min: 81, max: 100 },
-    { label: '101-115', min: 101, max: 115 },
-    { label: '116+', min: 116, max: 999 },
-  ];
+  const lvlRanges = configuredBrackets([
+    [1, 30], [31, 60], [61, 80], [81, 100], [101, 115], [116, Number.MAX_SAFE_INTEGER],
+  ]).map(([min, max]) => ({ label: `${min}-${max}`, min, max }));
   lines.push('| Level Range | Count | Avg Cast (s) | Avg Recast (s) | % Instant |');
   lines.push('|:------------|------:|-------------:|---------------:|----------:|');
   for (const r of lvlRanges) {
@@ -28316,7 +27870,7 @@ export async function getSpellSummonAnalysis(className: string): Promise<string>
   const summonSpells: { name: string; level: number; categories: string[]; mana: number; castTime: number; targetType: string }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -28428,7 +27982,7 @@ export async function getClassRegenProfile(className: string): Promise<string> {
   const regenSpells: { name: string; level: number; types: string[]; values: Record<string, number>; duration: number; mana: number; targetType: string; beneficial: boolean }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -28553,7 +28107,7 @@ export async function getSpellDamageShieldProfile(className: string): Promise<st
   const dsSpells: { name: string; level: number; dsType: string; value: number; duration: number; mana: number; targetType: string }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -28624,14 +28178,9 @@ export async function getSpellDamageShieldProfile(className: string): Promise<st
 
   // Level progression of DS values
   lines.push('', '## DS Value by Level Range', '');
-  const lvlRanges = [
-    { label: '1-30', min: 1, max: 30 },
-    { label: '31-60', min: 31, max: 60 },
-    { label: '61-80', min: 61, max: 80 },
-    { label: '81-100', min: 81, max: 100 },
-    { label: '101-115', min: 101, max: 115 },
-    { label: '116+', min: 116, max: 999 },
-  ];
+  const lvlRanges = configuredBrackets([
+    [1, 30], [31, 60], [61, 80], [81, 100], [101, 115], [116, Number.MAX_SAFE_INTEGER],
+  ]).map(([min, max]) => ({ label: `${min}-${max}`, min, max }));
   lines.push('| Level Range | Count | Avg DS Value | Max DS Value |');
   lines.push('|:------------|------:|-------------:|-------------:|');
   for (const r of lvlRanges) {
@@ -28692,7 +28241,7 @@ export async function getClassResurrectionComparison(): Promise<string> {
     if (!hasRez) continue;
 
     for (const cid of classIds) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + cid - 1]) || 255;
+      const level = getSpellClassLevel(spell.fields, cid) || 255;
       if (level <= 0 || level >= 255) continue;
       const mana = parseInt(spell.fields[SF.MANA]) || 0;
       const castTime = parseInt(spell.fields[SF.CAST_TIME]) || 0;
@@ -28708,7 +28257,7 @@ export async function getClassResurrectionComparison(): Promise<string> {
   }
 
   const lines = ['# Cross-Class Resurrection Spell Comparison', ''];
-  lines.push('*Compares all resurrection spells across all 16 classes.*', '');
+  lines.push(`*Compares all resurrection spells across all ${CLASS_ID_LIST.length} classes.*`, '');
 
   // Summary
   lines.push('## Resurrection Spell Counts by Class', '');
@@ -28791,7 +28340,7 @@ export async function getSpellRuneAbsorbProfile(className: string): Promise<stri
   const runeSpells: { name: string; level: number; runeType: string; value: number; duration: number; mana: number; targetType: string }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     if (spell.fields[SF.BENEFICIAL] !== '1') continue; // only beneficial
 
@@ -28906,7 +28455,7 @@ export async function getClassSpellEffectDiversity(className: string): Promise<s
   let totalSpells = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpells++;
 
@@ -29022,7 +28571,7 @@ export async function getClassGroupBuffProfile(className: string): Promise<strin
   const groupBuffs: { name: string; level: number; effects: string[]; duration: number; mana: number; castTime: number; targetType: string; category: string }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     if (spell.fields[SF.BENEFICIAL] !== '1') continue;
 
@@ -29147,7 +28696,7 @@ export async function getClassHealBreakdown(className: string): Promise<string> 
   const heals: { name: string; level: number; healValue: number; isHoT: boolean; duration: number; mana: number; castTime: number; targetType: string; category: string }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     if (spell.fields[SF.BENEFICIAL] !== '1') continue;
 
@@ -29298,7 +28847,7 @@ export async function getClassMeleeDisciplineProfile(className: string): Promise
   const disciplines: { name: string; level: number; endurance: number; mana: number; castTime: number; recast: number; duration: number; timerId: number; effects: string[]; category: string }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const endurance = parseInt(spell.fields[SF.ENDURANCE]) || 0;
@@ -29457,7 +29006,7 @@ export async function getClassPetSpellProfile(className: string): Promise<string
   const petSpells: PetSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -29620,7 +29169,7 @@ export async function getClassCureSpellProfile(className: string): Promise<strin
   const cureSpells: CureSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -29781,7 +29330,7 @@ export async function getClassTransportProfile(className: string): Promise<strin
   const travelSpells: TravelSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -29965,7 +29514,7 @@ export async function getClassResistDebuffProfile(className: string): Promise<st
   const debuffs: ResistDebuff[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -30119,7 +29668,7 @@ export async function getClassManaRecoveryProfile(className: string): Promise<st
   const manaSpells: ManaSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -30300,7 +29849,7 @@ export async function getClassSpellFocusProfile(className: string): Promise<stri
   const focusSpells: FocusSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     if (spell.fields[SF.BENEFICIAL] !== '1') continue;
 
@@ -30457,7 +30006,7 @@ export async function getClassAESpellProfile(className: string): Promise<string>
   const aeSpells: AESpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const targetTypeId = parseInt(spell.fields[SF.TARGET_TYPE]) || 0;
@@ -30595,7 +30144,7 @@ export async function getClassInstantCastProfile(className: string): Promise<str
   const instantSpells: InstantSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const castTime = parseInt(spell.fields[SF.CAST_TIME]) || 0;
@@ -30647,7 +30196,7 @@ export async function getClassInstantCastProfile(className: string): Promise<str
   // Total spells for this class (for %)
   let totalClassSpells = 0;
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level > 0 && level < 255) totalClassSpells++;
   }
 
@@ -30735,7 +30284,7 @@ export async function getClassBuffDurationAnalysis(className: string): Promise<s
   const buffs: BuffSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     if (spell.fields[SF.BENEFICIAL] !== '1') continue;
 
@@ -30915,7 +30464,7 @@ export async function getClassMeleeCombatProfile(className: string): Promise<str
   const meleeSpells: MeleeSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -31038,7 +30587,7 @@ export async function getClassStatBuffProfile(className: string): Promise<string
   const statSpells: StatSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -31193,7 +30742,7 @@ export async function getClassLifetapProfile(className: string): Promise<string>
   const hpSpells: HPSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -31359,7 +30908,7 @@ export async function getClassAggroManagementProfile(className: string): Promise
   const aggroSpells: AggroSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -31529,7 +31078,7 @@ export async function getClassEnduranceProfile(className: string): Promise<strin
   const endSpells: EndSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -31701,7 +31250,7 @@ export async function getClassSkillModifierProfile(className: string): Promise<s
   const skillSpells: SkillSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -31860,7 +31409,7 @@ export async function getClassSongModifierProfile(className: string): Promise<st
   const songSpells: SongSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -32005,7 +31554,7 @@ export async function getClassACAttackProfile(className: string): Promise<string
   const acSpells: ACSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -32167,7 +31716,7 @@ export async function getClassHasteSlowProfile(className: string): Promise<strin
   const hasteSpells: HasteSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -32304,7 +31853,7 @@ export async function getClassSpellResistTypeProfile(className: string): Promise
   const resistSpells: ResistSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const resistId = parseInt(spell.fields[SF.RESIST_TYPE]) || 0;
@@ -32425,7 +31974,7 @@ export async function getClassDeathSaveProfile(className: string): Promise<strin
   const escapeSpells: EscapeSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -32537,7 +32086,7 @@ export async function getClassSpellLineProgression(className: string): Promise<s
   const classSpells: ClassSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const name = spell.fields[SF.NAME];
@@ -32668,7 +32217,7 @@ export async function getClassResistBuffProfile(className: string): Promise<stri
   const resistSpells: ResistBuffSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -32812,7 +32361,7 @@ export async function getClassHPRegenProfile(className: string): Promise<string>
   const regenSpells: RegenSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -32955,7 +32504,7 @@ export async function getClassSpellRangeProfile(className: string): Promise<stri
   const rangeSpells: RangeSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const range = parseInt(spell.fields[SF.RANGE]) || 0;
@@ -33097,7 +32646,7 @@ export async function getClassSpellAcquisitionCurve(className: string): Promise<
   let totalSpells = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpells++;
     levelCounts[level] = (levelCounts[level] || 0) + 1;
@@ -33170,7 +32719,7 @@ export async function getClassSpellAcquisitionCurve(className: string): Promise<
   lines.push('| Level | Cumulative Spells | % of Total |');
   lines.push('|------:|------------------:|-----------:|');
   let cumulative = 0;
-  const milestones = [10, 20, 30, 40, 50, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120];
+  const milestones = configuredMilestones([10, 20, 30, 40, 50, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120]);
   for (const milestone of milestones) {
     for (let l = (milestone === 10 ? 1 : milestones[milestones.indexOf(milestone) - 1] + 1); l <= milestone; l++) {
       cumulative += levelCounts[l] || 0;
@@ -33222,7 +32771,7 @@ export async function getClassMovementProfile(className: string): Promise<string
   const movementSpells: MovementSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -33382,7 +32931,7 @@ export async function getClassDamageShieldProfile(className: string): Promise<st
   const dsSpells: DSSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -33538,7 +33087,7 @@ export async function getClassStunMezProfile(className: string): Promise<string>
   const stunMezSpells: StunMezSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -33738,7 +33287,7 @@ export async function getClassSpellFocusLimitProfile(className: string): Promise
   const focusSpells: FocusSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -33874,7 +33423,7 @@ export async function getClassCharmFearProfile(className: string): Promise<strin
   const cfSpells: CFSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -34035,7 +33584,7 @@ export async function getClassCritProfile(className: string): Promise<string> {
   const critSpells: CritSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -34151,7 +33700,7 @@ export async function getClassAvoidanceProfile(className: string): Promise<strin
   const avoidSpells: AvoidSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -34266,7 +33815,7 @@ export async function getClassSpecialAttackProfile(className: string): Promise<s
   const specialSpells: SpecialSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -34379,7 +33928,7 @@ export async function getClassVisibilityProfile(className: string): Promise<stri
   const visSpells: VisSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -34499,7 +34048,7 @@ export async function getClassSilenceAmnesiaProfile(className: string): Promise<
   const silenceSpells: SilenceSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -34610,7 +34159,7 @@ export async function getClassProcProfile(className: string): Promise<string> {
   const procSpells: ProcSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -34737,7 +34286,7 @@ export async function getClassMaxHPManaProfile(className: string): Promise<strin
   const maxSpells: MaxSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -34827,27 +34376,14 @@ export async function getClassSpellBeneficialRatio(className: string): Promise<s
   let totalDet = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const beneficial = spell.fields[SF.BENEFICIAL] === '1';
     if (beneficial) totalBen++;
     else totalDet++;
 
-    let bracketKey: string;
-    if (level <= 10) bracketKey = '1-10';
-    else if (level <= 20) bracketKey = '11-20';
-    else if (level <= 30) bracketKey = '21-30';
-    else if (level <= 40) bracketKey = '31-40';
-    else if (level <= 50) bracketKey = '41-50';
-    else if (level <= 60) bracketKey = '51-60';
-    else if (level <= 70) bracketKey = '61-70';
-    else if (level <= 80) bracketKey = '71-80';
-    else if (level <= 90) bracketKey = '81-90';
-    else if (level <= 100) bracketKey = '91-100';
-    else if (level <= 110) bracketKey = '101-110';
-    else if (level <= 120) bracketKey = '111-120';
-    else bracketKey = '121+';
+    const bracketKey = levelBracketLabel(level);
 
     if (!brackets[bracketKey]) brackets[bracketKey] = { ben: 0, det: 0, total: 0 };
     brackets[bracketKey].total++;
@@ -34874,7 +34410,7 @@ export async function getClassSpellBeneficialRatio(className: string): Promise<s
   lines.push('## By Level Bracket', '');
   lines.push('| Bracket | Beneficial | Detrimental | Total | Ben % | Bar |');
   lines.push('|:--------|----------:|-----------:|------:|------:|:----|');
-  const orderedBrackets = ['1-10', '11-20', '21-30', '31-40', '41-50', '51-60', '61-70', '71-80', '81-90', '91-100', '101-110', '111-120', '121+'];
+  const orderedBrackets = TEN_LEVEL_BRACKET_LABELS;
   for (const bk of orderedBrackets) {
     const data = brackets[bk];
     if (!data) continue;
@@ -34888,7 +34424,7 @@ export async function getClassSpellBeneficialRatio(className: string): Promise<s
   const targetBen: Record<string, number> = {};
   const targetDet: Record<string, number> = {};
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     const beneficial = spell.fields[SF.BENEFICIAL] === '1';
     const targetTypeId = parseInt(spell.fields[SF.TARGET_TYPE]) || 0;
@@ -34920,22 +34456,9 @@ export async function getClassPetEnhancementProfile(className: string): Promise<
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const PET_SPAS: Record<number, string> = {
-    105: 'Pet Shield',
-    167: 'Pet Haste',
-    180: 'Pet Crit Melee',
-    181: 'Pet Crit Spell',
-    182: 'Pet Max HP',
-    183: 'Pet Avoidance',
-    196: 'Extended Pet Duration',
-    197: 'Pet Power Increase',
-    205: 'Mend Companion',
-    209: 'Pet Melee Crit Damage',
-    225: 'Pet Discipline',
-    276: 'Pet Flurry',
-    277: 'Pet Crit',
-    319: 'Focus Pet',
-  };
+  const PET_SPAS: Record<number, string> = Object.fromEntries(
+    [...spaIdsWithSemantic('effect:petEnhancement')].map(spa => [spa, SPA_NAMES[spa] || `SPA ${spa}`])
+  );
 
   interface PetEnhSpell {
     name: string;
@@ -34950,7 +34473,7 @@ export async function getClassPetEnhancementProfile(className: string): Promise<
   const petEnhSpells: PetEnhSpell[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     let effectField = '';
@@ -35038,7 +34561,7 @@ export async function getClassTimerGroupProfile(className: string): Promise<stri
   let totalWithout = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const timerId = parseInt(spell.fields[SF.TIMER_ID]) || 0;
@@ -35110,27 +34633,14 @@ export async function getClassManaEfficiencyByLevel(className: string): Promise<
   const classIndex = classId - 1;
 
   const bracketData: Record<string, { totalMana: number; count: number; maxMana: number; minMana: number; free: number }> = {};
-  const bracketOrder = ['1-10', '11-20', '21-30', '31-40', '41-50', '51-60', '61-70', '71-80', '81-90', '91-100', '101-110', '111-120', '121+'];
+  const bracketOrder = TEN_LEVEL_BRACKET_LABELS;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const mana = parseInt(spell.fields[SF.MANA]) || 0;
-    let bk: string;
-    if (level <= 10) bk = '1-10';
-    else if (level <= 20) bk = '11-20';
-    else if (level <= 30) bk = '21-30';
-    else if (level <= 40) bk = '31-40';
-    else if (level <= 50) bk = '41-50';
-    else if (level <= 60) bk = '51-60';
-    else if (level <= 70) bk = '61-70';
-    else if (level <= 80) bk = '71-80';
-    else if (level <= 90) bk = '81-90';
-    else if (level <= 100) bk = '91-100';
-    else if (level <= 110) bk = '101-110';
-    else if (level <= 120) bk = '111-120';
-    else bk = '121+';
+    const bk = levelBracketLabel(level);
 
     if (!bracketData[bk]) bracketData[bk] = { totalMana: 0, count: 0, maxMana: 0, minMana: Infinity, free: 0 };
     bracketData[bk].count++;
@@ -35191,7 +34701,7 @@ export async function getClassManaEfficiencyByLevel(className: string): Promise<
   lines.push('|:------|------:|-----:|:---------|:-------|');
   const expensiveSpells: { name: string; level: number; mana: number; castTime: number; targetType: string }[] = [];
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     const mana = parseInt(spell.fields[SF.MANA]) || 0;
     if (mana > 0) {
@@ -35231,7 +34741,7 @@ export async function getClassSpellCategoryProfile(className: string): Promise<s
   let totalSpells = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpells++;
 
@@ -35303,7 +34813,7 @@ export async function getClassCastTimeDistribution(className: string): Promise<s
   let totalSpells = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpells++;
 
@@ -35321,10 +34831,7 @@ export async function getClassCastTimeDistribution(className: string): Promise<s
     else if (castSec <= 10) brackets['5-10s']++;
     else brackets['10+s']++;
 
-    const bracketLabel = level <= 10 ? '1-10' : level <= 20 ? '11-20' : level <= 30 ? '21-30' :
-      level <= 40 ? '31-40' : level <= 50 ? '41-50' : level <= 60 ? '51-60' :
-      level <= 70 ? '61-70' : level <= 80 ? '71-80' : level <= 90 ? '81-90' :
-      level <= 100 ? '91-100' : level <= 110 ? '101-110' : level <= 120 ? '111-120' : '121+';
+    const bracketLabel = levelBracketLabel(level);
     if (!bracketByLevel[bracketLabel]) bracketByLevel[bracketLabel] = { total: 0, count: 0, max: 0, maxName: '' };
     bracketByLevel[bracketLabel].total += castMs;
     bracketByLevel[bracketLabel].count++;
@@ -35355,7 +34862,7 @@ export async function getClassCastTimeDistribution(className: string): Promise<s
   lines.push('', '## Average Cast Time by Level Bracket', '');
   lines.push('| Bracket | Spells | Avg (s) | Max (s) | Slowest |');
   lines.push('|:--------|------:|--------:|--------:|:--------|');
-  const levelOrder = ['1-10','11-20','21-30','31-40','41-50','51-60','61-70','71-80','81-90','91-100','101-110','111-120','121+'];
+  const levelOrder = TEN_LEVEL_BRACKET_LABELS;
   for (const bl of levelOrder) {
     const data = bracketByLevel[bl];
     if (!data) continue;
@@ -35392,7 +34899,7 @@ export async function getClassRecastTimeProfile(className: string): Promise<stri
   let withRecast = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpells2++;
 
@@ -35467,7 +34974,7 @@ export async function getClassTargetTypeProfile(className: string): Promise<stri
   let totalSpells3 = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpells3++;
 
@@ -35529,7 +35036,7 @@ export async function getClassRecourseProfile(className: string): Promise<string
   let totalSpellsR = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsR++;
 
@@ -35590,7 +35097,7 @@ export async function getClassPushbackProfile(className: string): Promise<string
   let totalSpellsP = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsP++;
 
@@ -35654,7 +35161,7 @@ export async function getClassSpellRecoveryProfile(className: string): Promise<s
   let withRecovery = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsSR++;
 
@@ -35730,8 +35237,8 @@ export async function getClassSpellOverlap(className1: string, className2: strin
   const only2Examples: string[] = [];
 
   for (const spell of spells.values()) {
-    const lvl1 = parseInt(spell.fields[SF.CLASS_LEVEL_START + idx1]) || 255;
-    const lvl2 = parseInt(spell.fields[SF.CLASS_LEVEL_START + idx2]) || 255;
+    const lvl1 = getSpellClassLevel(spell.fields, CLASS_ID_LIST[idx1]) || 255;
+    const lvl2 = getSpellClassLevel(spell.fields, CLASS_ID_LIST[idx2]) || 255;
     const has1 = lvl1 > 0 && lvl1 < 255;
     const has2 = lvl2 > 0 && lvl2 < 255;
     if (!has1 && !has2) continue;
@@ -35811,7 +35318,7 @@ export async function getClassAERangeProfile(className: string): Promise<string>
   let totalSpellsAE = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsAE++;
 
@@ -35895,7 +35402,7 @@ export async function getClassSpellDensityMap(className: string): Promise<string
   let maxLevel = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsDM++;
     levelCounts[level] = (levelCounts[level] || 0) + 1;
@@ -35986,7 +35493,7 @@ export async function getClassSpellUpgradeChains(className: string): Promise<str
   // Collect all class spells with their names and levels
   const classSpells: { name: string; level: number }[] = [];
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     classSpells.push({ name: spell.fields[SF.NAME], level });
   }
@@ -36071,25 +35578,12 @@ export async function getClassLevelCapProgression(className: string): Promise<st
   const classId = CLASS_NAME_TO_ID[className.toLowerCase()];
   if (!classId) return `Unknown class: "${className}". Valid classes: ${Object.values(CLASS_IDS).join(', ')}`;
   const classFullName = CLASS_IDS[classId];
-  const classIndex = classId - 1;
+  const classIndex = CLASS_ID_LIST.indexOf(classId);
 
-  const levelCaps = [
-    { cap: 50, era: 'Classic/Kunark/Velious' },
-    { cap: 60, era: 'Luclin/PoP' },
-    { cap: 65, era: 'GoD/OoW' },
-    { cap: 70, era: 'DoN/DoDH/PoR' },
-    { cap: 75, era: 'TSS/TBS' },
-    { cap: 80, era: 'SoF/SoD' },
-    { cap: 85, era: 'UF/HoT' },
-    { cap: 90, era: 'VoA/RoF' },
-    { cap: 95, era: 'CotF/TDS' },
-    { cap: 100, era: 'TBM/EoK' },
-    { cap: 105, era: 'RoS/TBL' },
-    { cap: 110, era: 'ToV/CoV' },
-    { cap: 115, era: 'ToL' },
-    { cap: 120, era: 'NoS/LS' },
-    { cap: 125, era: 'HS+' },
-  ];
+  const levelCaps = CURRENT_PROFILE.rules.historicalLevelCaps;
+  if (!levelCaps || levelCaps.length === 0) {
+    return `Historical level-cap progression is unsupported for profile ${CURRENT_PROFILE.id}.`;
+  }
 
   // Count spells available at each cap
   const capData: { cap: number; era: string; total: number; newAtCap: number }[] = [];
@@ -36098,7 +35592,7 @@ export async function getClassLevelCapProgression(className: string): Promise<st
   for (const { cap, era } of levelCaps) {
     let total = 0;
     for (const spell of spells.values()) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+      const level = getSpellClassLevel(spell.fields, classId) || 255;
       if (level > 0 && level <= cap && level < 255) total++;
     }
     capData.push({ cap, era, total, newAtCap: total - prevTotal });
@@ -36148,7 +35642,7 @@ export async function getClassMultiEffectProfile(className: string): Promise<str
   let totalSpellsME = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsME++;
 
@@ -36210,9 +35704,11 @@ export async function getClassMultiEffectProfile(className: string): Promise<str
 
   // Average effect count by level bracket
   const avgByBracket: Record<string, { total: number; count: number }> = {};
+  const complexityLevelBrackets = configuredBrackets([
+    [1, 50], [51, 70], [71, 90], [91, 110], [111, 120], [121, Number.MAX_SAFE_INTEGER],
+  ]);
   for (const s of complexSpells) {
-    const bl = s.level <= 50 ? '1-50' : s.level <= 70 ? '51-70' : s.level <= 90 ? '71-90' :
-      s.level <= 110 ? '91-110' : s.level <= 120 ? '111-120' : '121+';
+    const bl = levelBracketLabel(s.level, complexityLevelBrackets);
     if (!avgByBracket[bl]) avgByBracket[bl] = { total: 0, count: 0 };
     avgByBracket[bl].total += s.effectCount;
     avgByBracket[bl].count++;
@@ -36236,22 +35732,22 @@ export async function getClassSignatureSpells(className: string): Promise<string
   const classId = CLASS_NAME_TO_ID[className.toLowerCase()];
   if (!classId) return `Unknown class: "${className}". Valid classes: ${Object.values(CLASS_IDS).join(', ')}`;
   const classFullName = CLASS_IDS[classId];
-  const classIndex = classId - 1;
+  const classIndex = CLASS_ID_LIST.indexOf(classId);
 
   // Find spells that ONLY this class can use (no other class has level < 255)
   const signatureSpells: { name: string; level: number; target: string }[] = [];
   let totalClassSpells = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalClassSpells++;
 
     // Check if any other class has this spell
     let otherClassHas = false;
-    for (let ci = 0; ci < 16; ci++) {
+    for (let ci = 0; ci < CLASS_ID_LIST.length; ci++) {
       if (ci === classIndex) continue;
-      const otherLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + ci]) || 255;
+      const otherLevel = getSpellClassLevel(spell.fields, CLASS_ID_LIST[ci]) || 255;
       if (otherLevel > 0 && otherLevel < 255) { otherClassHas = true; break; }
     }
 
@@ -36273,10 +35769,12 @@ export async function getClassSignatureSpells(className: string): Promise<string
 
   // By level bracket
   const bracketCounts: Record<string, number> = {};
+  const signatureBrackets = configuredBrackets([
+    [1, 50], [51, 60], [61, 70], [71, 80], [81, 90], [91, 100],
+    [101, 110], [111, 120], [121, Number.MAX_SAFE_INTEGER],
+  ]);
   for (const s of signatureSpells) {
-    const bl = s.level <= 50 ? '1-50' : s.level <= 60 ? '51-60' : s.level <= 70 ? '61-70' :
-      s.level <= 80 ? '71-80' : s.level <= 90 ? '81-90' : s.level <= 100 ? '91-100' :
-      s.level <= 110 ? '101-110' : s.level <= 120 ? '111-120' : '121+';
+    const bl = levelBracketLabel(s.level, signatureBrackets);
     bracketCounts[bl] = (bracketCounts[bl] || 0) + 1;
   }
 
@@ -36287,22 +35785,23 @@ export async function getClassSignatureSpells(className: string): Promise<string
     lines.push(`| ${bl} | ${count} |`);
   }
 
-  // Show classic-era (1-60) signature spells
-  const classicSig = signatureSpells.filter(s => s.level <= 60);
-  if (classicSig.length > 0) {
-    lines.push('', '## Classic Era Signature Spells (Lvl 1-60)', '');
+  // Show early-level signature spells without assuming a Live expansion boundary.
+  const earlyLevelMaximum = Math.min(60, MAX_GAME_LEVEL);
+  const earlySignatureSpells = signatureSpells.filter(s => s.level <= earlyLevelMaximum);
+  if (earlySignatureSpells.length > 0) {
+    lines.push('', `## Early-Level Signature Spells (Lvl 1-${earlyLevelMaximum})`, '');
     lines.push('| Spell | Level | Target |');
     lines.push('|:------|------:|:-------|');
-    for (const s of classicSig.slice(0, 30)) {
+    for (const s of earlySignatureSpells.slice(0, 30)) {
       lines.push(`| ${s.name} | ${s.level} | ${s.target} |`);
     }
-    if (classicSig.length > 30) lines.push(`| ...and ${classicSig.length - 30} more | | |`);
+    if (earlySignatureSpells.length > 30) lines.push(`| ...and ${earlySignatureSpells.length - 30} more | | |`);
   }
 
-  // Show recent signature spells (111+)
-  const recentSig = signatureSpells.filter(s => s.level >= 111 && s.level < 254);
+  // Show high-level signature spells relative to the selected profile's cap.
+  const recentSig = signatureSpells.filter(s => s.level >= PROFILE_ENDGAME_LEVEL);
   if (recentSig.length > 0) {
-    lines.push('', '## Recent Signature Spells (Lvl 111+)', '');
+    lines.push('', `## High-Level Signature Spells (Lvl ${PROFILE_ENDGAME_LEVEL}+)`, '');
     lines.push('| Spell | Level | Target |');
     lines.push('|:------|------:|:-------|');
     for (const s of recentSig.slice(-30)) {
@@ -36329,7 +35828,7 @@ export async function getClassSPABreadth(className: string): Promise<string> {
   let totalSpellsSB = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsSB++;
 
@@ -36401,7 +35900,7 @@ export async function getClassSpellScalingAnalysis(className: string): Promise<s
     1: 'AC (Debuff)',
   };
 
-  const bracketOrder = ['1-10','11-20','21-30','31-40','41-50','51-60','61-70','71-80','81-90','91-100','101-110','111-120','121+'];
+  const bracketOrder = TEN_LEVEL_BRACKET_LABELS;
   const scalingData: Record<string, Record<string, { max: number; maxName: string; avg: number; count: number; total: number }>> = {};
 
   for (const bl of bracketOrder) {
@@ -36409,13 +35908,10 @@ export async function getClassSpellScalingAnalysis(className: string): Promise<s
   }
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
-    const bl = level <= 10 ? '1-10' : level <= 20 ? '11-20' : level <= 30 ? '21-30' :
-      level <= 40 ? '31-40' : level <= 50 ? '41-50' : level <= 60 ? '51-60' :
-      level <= 70 ? '61-70' : level <= 80 ? '71-80' : level <= 90 ? '81-90' :
-      level <= 100 ? '91-100' : level <= 110 ? '101-110' : level <= 120 ? '111-120' : '121+';
+    const bl = levelBracketLabel(level);
 
     let effectField = '';
     for (let i = spell.fields.length - 1; i >= 0; i--) {
@@ -36487,7 +35983,7 @@ export async function getClassDamagePerMana(className: string): Promise<string> 
   const dpmSpells: { name: string; level: number; damage: number; mana: number; dpm: number; castSec: number; target: string }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     const mana = parseInt(spell.fields[SF.MANA]) || 0;
     if (mana <= 0) continue;
@@ -36534,12 +36030,9 @@ export async function getClassDamagePerMana(className: string): Promise<string> 
 
   // DPM by level bracket
   const bracketDPM: Record<string, { totalDPM: number; count: number; best: string; bestDPM: number }> = {};
-  const bracketOrder = ['1-10','11-20','21-30','31-40','41-50','51-60','61-70','71-80','81-90','91-100','101-110','111-120','121+'];
+  const bracketOrder = TEN_LEVEL_BRACKET_LABELS;
   for (const s of dpmSpells) {
-    const bl = s.level <= 10 ? '1-10' : s.level <= 20 ? '11-20' : s.level <= 30 ? '21-30' :
-      s.level <= 40 ? '31-40' : s.level <= 50 ? '41-50' : s.level <= 60 ? '51-60' :
-      s.level <= 70 ? '61-70' : s.level <= 80 ? '71-80' : s.level <= 90 ? '81-90' :
-      s.level <= 100 ? '91-100' : s.level <= 110 ? '101-110' : s.level <= 120 ? '111-120' : '121+';
+    const bl = levelBracketLabel(s.level);
     if (!bracketDPM[bl]) bracketDPM[bl] = { totalDPM: 0, count: 0, best: '', bestDPM: 0 };
     bracketDPM[bl].totalDPM += s.dpm;
     bracketDPM[bl].count++;
@@ -36571,18 +36064,20 @@ export async function getClassEnduranceVsManaProfile(className: string): Promise
   let totalSpellsEV = 0, manaOnly = 0, endOnly = 0, both = 0, neither = 0;
   const manaByLevel: Record<string, number> = {};
   const endByLevel: Record<string, number> = {};
-  const bracketOrder2 = ['1-50','51-70','71-90','91-110','111-120','121+'];
+  const resourceTypeBrackets = configuredBrackets([
+    [1, 50], [51, 70], [71, 90], [91, 110], [111, 120], [121, Number.MAX_SAFE_INTEGER],
+  ]);
+  const bracketOrder2 = resourceTypeBrackets.map(([min, max]) => `${min}-${max}`);
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsEV++;
 
     const mana = parseInt(spell.fields[SF.MANA]) || 0;
     const end = parseInt(spell.fields[SF.ENDURANCE]) || 0;
 
-    const bl = level <= 50 ? '1-50' : level <= 70 ? '51-70' : level <= 90 ? '71-90' :
-      level <= 110 ? '91-110' : level <= 120 ? '111-120' : '121+';
+    const bl = levelBracketLabel(level, resourceTypeBrackets);
 
     if (mana > 0 && end > 0) { both++; manaByLevel[bl] = (manaByLevel[bl] || 0) + 1; endByLevel[bl] = (endByLevel[bl] || 0) + 1; }
     else if (mana > 0) { manaOnly++; manaByLevel[bl] = (manaByLevel[bl] || 0) + 1; }
@@ -36636,7 +36131,7 @@ export async function getClassSpellNamePatterns(className: string): Promise<stri
   const stopWords = new Set(['the', 'of', 'a', 'an', 'and', 'or', 'to', 'in', 'for', 'on', 'at', 'by', 'rk', 'ii', 'iii', 'iv', 'v', 'vi', 'vii', 'viii', 'ix', 'x', 'xi', 'xii', 'xiii', 'xiv', 'xv', 'xvi', 'xvii', 'xviii', 'xix', 'xx', 'xxi', 'i']);
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsNP++;
 
@@ -36693,7 +36188,7 @@ export async function getClassHealPerMana(className: string): Promise<string> {
   const hpmSpells: { name: string; level: number; heal: number; mana: number; hpm: number; castSec: number; target: string }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     if (spell.fields[SF.BENEFICIAL] !== '1') continue;
     const mana = parseInt(spell.fields[SF.MANA]) || 0;
@@ -36738,13 +36233,10 @@ export async function getClassHealPerMana(className: string): Promise<string> {
     lines.push(`| ${s.name} | ${s.level} | ${s.heal.toLocaleString()} | ${s.mana.toLocaleString()} | ${s.hpm.toFixed(2)} | ${s.castSec.toFixed(1)} | ${s.target} |`);
   }
 
-  const bracketOrder3 = ['1-10','11-20','21-30','31-40','41-50','51-60','61-70','71-80','81-90','91-100','101-110','111-120','121+'];
+  const bracketOrder3 = TEN_LEVEL_BRACKET_LABELS;
   const bracketHPM: Record<string, { totalHPM: number; count: number; best: string; bestHPM: number }> = {};
   for (const s of hpmSpells) {
-    const bl = s.level <= 10 ? '1-10' : s.level <= 20 ? '11-20' : s.level <= 30 ? '21-30' :
-      s.level <= 40 ? '31-40' : s.level <= 50 ? '41-50' : s.level <= 60 ? '51-60' :
-      s.level <= 70 ? '61-70' : s.level <= 80 ? '71-80' : s.level <= 90 ? '81-90' :
-      s.level <= 100 ? '91-100' : s.level <= 110 ? '101-110' : s.level <= 120 ? '111-120' : '121+';
+    const bl = levelBracketLabel(s.level);
     if (!bracketHPM[bl]) bracketHPM[bl] = { totalHPM: 0, count: 0, best: '', bestHPM: 0 };
     bracketHPM[bl].totalHPM += s.hpm;
     bracketHPM[bl].count++;
@@ -36782,7 +36274,7 @@ export async function getClassIllusionProfile(className: string): Promise<string
   let totalSpellsIL = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsIL++;
 
@@ -36847,7 +36339,7 @@ export async function getClassSummonProfile(className: string): Promise<string> 
   let totalSpellsSU = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsSU++;
 
@@ -36912,21 +36404,21 @@ export async function getClassSpellSharedMatrix(className: string): Promise<stri
   const classId = CLASS_NAME_TO_ID[className.toLowerCase()];
   if (!classId) return `Unknown class: "${className}". Valid classes: ${Object.values(CLASS_IDS).join(', ')}`;
   const classFullName = CLASS_IDS[classId];
-  const classIndex = classId - 1;
+  const classIndex = CLASS_ID_LIST.indexOf(classId);
 
   const sharedCounts: Record<number, number> = {};
   let totalClassSpellsSM = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalClassSpellsSM++;
 
-    for (let ci = 0; ci < 16; ci++) {
+    for (let ci = 0; ci < CLASS_ID_LIST.length; ci++) {
       if (ci === classIndex) continue;
-      const otherLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + ci]) || 255;
+      const otherLevel = getSpellClassLevel(spell.fields, CLASS_ID_LIST[ci]) || 255;
       if (otherLevel > 0 && otherLevel < 255) {
-        const otherClassId = ci + 1;
+        const otherClassId = CLASS_ID_LIST[ci];
         sharedCounts[otherClassId] = (sharedCounts[otherClassId] || 0) + 1;
       }
     }
@@ -36979,7 +36471,7 @@ export async function getClassRootSnareProfile(className: string): Promise<strin
   let totalSpellsRS = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsRS++;
 
@@ -37065,7 +36557,7 @@ export async function getClassDispelProfile(className: string): Promise<string> 
   let totalSpellsDP = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsDP++;
 
@@ -37133,9 +36625,9 @@ export async function getClassSpellDurationBreakdown(className: string): Promise
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  // Approximate duration in ticks at level 100
+  // Approximate duration in ticks at a level valid for the selected profile.
   function calcTicks(formula: number, value: number): number {
-    const lvl = 100;
+    const lvl = PROFILE_REFERENCE_LEVEL;
     switch (formula) {
       case 0: return 0;
       case 1: return Math.min(Math.ceil(lvl / 2), value || 1);
@@ -37169,7 +36661,7 @@ export async function getClassSpellDurationBreakdown(className: string): Promise
   let totalSpellsDur = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsDur++;
 
@@ -37188,7 +36680,7 @@ export async function getClassSpellDurationBreakdown(className: string): Promise
   }
 
   const lines = [`# ${classFullName} Spell Duration Breakdown`, ''];
-  lines.push('*Analyzes spell durations at level 100 reference — instant, short, medium, long, and permanent.*', '');
+  lines.push(`*Analyzes spell durations at level ${PROFILE_REFERENCE_LEVEL} reference — instant, short, medium, long, and permanent.*`, '');
   lines.push(`**Total spells:** ${totalSpellsDur}`, '');
 
   lines.push('## Duration Brackets', '');
@@ -37237,7 +36729,7 @@ export async function getClassBeneficialTargetAnalysis(className: string): Promi
   let totalAll = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalAll++;
 
@@ -37321,7 +36813,7 @@ export async function getClassDetrimentalAnalysis(className: string): Promise<st
   let totalAllDet = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalAllDet++;
 
@@ -37400,7 +36892,7 @@ export async function getClassTeleportProfile(className: string): Promise<string
   let totalSpellsTele = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsTele++;
 
@@ -37468,7 +36960,7 @@ export async function getClassResistProfile(className: string): Promise<string> 
   let totalSpellsRes = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsRes++;
 
@@ -37562,7 +37054,7 @@ export async function getClassManaDrainProfile(className: string): Promise<strin
   let totalSpellsMD = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsMD++;
 
@@ -37640,7 +37132,7 @@ export async function getClassSpellSlotProfile(className: string): Promise<strin
   let totalSpellsSP = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsSP++;
 
@@ -37710,9 +37202,12 @@ export async function getClassSpellRankDistribution(className: string): Promise<
   const rankCounts: Record<string, number> = { 'Base (Rk. I)': 0, 'Rk. II': 0, 'Rk. III': 0, 'Non-ranked': 0 };
   const rankByLevel: Record<string, Record<string, number>> = {};
   let totalSpellsRD = 0;
+  const rankLevelBrackets = configuredBrackets([
+    [1, 50], [51, 70], [71, 85], [86, 100], [101, 115], [116, Number.MAX_SAFE_INTEGER],
+  ]);
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsRD++;
 
@@ -37727,8 +37222,7 @@ export async function getClassSpellRankDistribution(className: string): Promise<
     }
     rankCounts[rank]++;
 
-    const bracket = level <= 50 ? '1-50' : level <= 70 ? '51-70' : level <= 85 ? '71-85' :
-      level <= 100 ? '86-100' : level <= 115 ? '101-115' : '116+';
+    const bracket = levelBracketLabel(level, rankLevelBrackets);
     if (!rankByLevel[bracket]) rankByLevel[bracket] = {};
     rankByLevel[bracket][rank] = (rankByLevel[bracket][rank] || 0) + 1;
   }
@@ -37747,7 +37241,7 @@ export async function getClassSpellRankDistribution(className: string): Promise<
   lines.push('', '## Rank Distribution by Level Bracket', '');
   lines.push('| Bracket | Non-ranked | Rk. I | Rk. II | Rk. III |');
   lines.push('|:--------|----------:|------:|-------:|--------:|');
-  for (const bracket of ['1-50', '51-70', '71-85', '86-100', '101-115', '116+']) {
+  for (const bracket of rankLevelBrackets.map(([min, max]) => `${min}-${max}`)) {
     const b = rankByLevel[bracket] || {};
     lines.push(`| ${bracket} | ${b['Non-ranked'] || 0} | ${b['Base (Rk. I)'] || 0} | ${b['Rk. II'] || 0} | ${b['Rk. III'] || 0} |`);
   }
@@ -37772,7 +37266,7 @@ export async function getClassCombatAbilityProfile(className: string): Promise<s
   let totalSpellsCA = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsCA++;
 
@@ -37842,7 +37336,7 @@ export async function getClassAECapacityProfile(className: string): Promise<stri
   const typeCounts: Record<string, number> = {};
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsAEC++;
 
@@ -37918,10 +37412,11 @@ export async function getGlobalSpellStatistics(): Promise<string> {
 
   for (const spell of spells.values()) {
     // Count per class
-    for (let ci = 0; ci < 16; ci++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + ci]) || 255;
+    for (let ci = 0; ci < CLASS_ID_LIST.length; ci++) {
+      const level = getSpellClassLevel(spell.fields, CLASS_ID_LIST[ci]) || 255;
       if (level > 0 && level < 255) {
-        const cName = CLASS_IDS[ci + 1] || `Class ${ci + 1}`;
+        const spellClassId = CLASS_ID_LIST[ci];
+        const cName = CLASS_IDS[spellClassId] || `Class ${spellClassId}`;
         classSpellCounts[cName] = (classSpellCounts[cName] || 0) + 1;
       }
     }
@@ -38003,7 +37498,7 @@ export async function getClassDefensiveCooldownProfile(className: string): Promi
   let totalSpellsDC = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsDC++;
 
@@ -38092,7 +37587,7 @@ export async function getClassOffensiveCooldownProfile(className: string): Promi
   let totalSpellsOC = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsOC++;
 
@@ -38162,11 +37657,15 @@ export async function getClassSpellPowerCurve(className: string): Promise<string
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const LEVEL_BRACKETS = ['1-10', '11-20', '21-30', '31-40', '41-50', '51-60', '61-70', '71-80', '81-90', '91-100', '101-110', '111-120', '121-130'];
+  const POWER_CURVE_RANGES = configuredBrackets([
+    [1, 10], [11, 20], [21, 30], [31, 40], [41, 50], [51, 60], [61, 70],
+    [71, 80], [81, 90], [91, 100], [101, 110], [111, 120], [121, Number.MAX_SAFE_INTEGER],
+  ]);
+  const LEVEL_BRACKETS = POWER_CURVE_RANGES.map(([lo, hi]) => `${lo}-${hi}`);
 
   function getBracket(lvl: number): string {
-    const idx = Math.min(Math.floor((lvl - 1) / 10), 12);
-    return LEVEL_BRACKETS[idx];
+    const range = POWER_CURVE_RANGES.find(([lo, hi]) => lvl >= lo && lvl <= hi);
+    return range ? `${range[0]}-${range[1]}` : `Outside 1-${MAX_GAME_LEVEL}`;
   }
 
   const bracketData: Record<string, { maxDmg: number; maxHeal: number; maxMana: number; spellCount: number; dmgSpell: string; healSpell: string }> = {};
@@ -38175,7 +37674,7 @@ export async function getClassSpellPowerCurve(className: string): Promise<string
   }
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const bracket = getBracket(level);
@@ -38256,7 +37755,7 @@ export async function getClassSpellsByExpansion(className: string): Promise<stri
   let totalSpellsExp = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsExp++;
 
@@ -38304,7 +37803,7 @@ export async function getClassSpellTimerConflictAnalysis(className: string): Pro
   let withTimer = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsTC++;
 
@@ -38366,15 +37865,15 @@ export async function getClassSpellGlobalRanking(className: string): Promise<str
   // Gather metrics for all classes
   const metrics: Record<number, { name: string; total: number; beneficial: number; detrimental: number; uniqueSPAs: Set<number>; maxDmg: number; maxHeal: number }> = {};
 
-  for (let ci = 1; ci <= 16; ci++) {
+  for (const ci of CLASS_ID_LIST) {
     const cName = CLASS_IDS[ci];
     if (!cName) continue;
     metrics[ci] = { name: cName, total: 0, beneficial: 0, detrimental: 0, uniqueSPAs: new Set(), maxDmg: 0, maxHeal: 0 };
   }
 
   for (const spell of spells.values()) {
-    for (let ci = 1; ci <= 16; ci++) {
-      const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + ci - 1]) || 255;
+    for (const ci of CLASS_ID_LIST) {
+      const level = getSpellClassLevel(spell.fields, ci) || 255;
       if (level <= 0 || level >= 255) continue;
       const m = metrics[ci];
       if (!m) continue;
@@ -38419,7 +37918,7 @@ export async function getClassSpellGlobalRanking(className: string): Promise<str
   if (!me) return 'No data available for this class.';
 
   const lines = [`# ${classFullName} Global Ranking`, ''];
-  lines.push('*How this class ranks among all 16 classes on key spell metrics.*', '');
+  lines.push(`*How this class ranks among all ${CLASS_ID_LIST.length} classes on key spell metrics.*`, '');
 
   lines.push('## Rankings', '');
   lines.push('| Metric | Value | Rank |');
@@ -38454,15 +37953,12 @@ export async function getClassResourceCostComparison(className: string): Promise
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const LEVEL_BRACKETS_RC = ['1-20', '21-40', '41-60', '61-80', '81-100', '101-120', '121+'];
+  const resourceCostBrackets = configuredBrackets([
+    [1, 20], [21, 40], [41, 60], [61, 80], [81, 100], [101, 120], [121, Number.MAX_SAFE_INTEGER],
+  ]);
+  const LEVEL_BRACKETS_RC = resourceCostBrackets.map(([min, max]) => `${min}-${max}`);
   function getBracketRC(lvl: number): string {
-    if (lvl <= 20) return '1-20';
-    if (lvl <= 40) return '21-40';
-    if (lvl <= 60) return '41-60';
-    if (lvl <= 80) return '61-80';
-    if (lvl <= 100) return '81-100';
-    if (lvl <= 120) return '101-120';
-    return '121+';
+    return levelBracketLabel(lvl, resourceCostBrackets);
   }
 
   const bracketMana: Record<string, number[]> = {};
@@ -38474,7 +37970,7 @@ export async function getClassResourceCostComparison(className: string): Promise
   let totalSpellsRC = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsRC++;
 
@@ -38533,7 +38029,7 @@ export async function getClassSpellBySPA(className: string, spaId: number): Prom
   let totalSpellsSQ = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsSQ++;
 
@@ -38613,7 +38109,7 @@ export async function getClassSpellByResistType(className: string, resistType: s
   let totalSpellsRT = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsRT++;
 
@@ -38683,7 +38179,7 @@ export async function getClassSpellByTargetType(className: string, targetType: s
   let totalSpellsTT = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsTT++;
 
@@ -38730,7 +38226,7 @@ export async function getClassSpellSearch(className: string, namePattern: string
   let totalSpellsSS = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsSS++;
 
@@ -38777,7 +38273,7 @@ export async function getClassSpellByLevel(className: string, level: number): Pr
   let totalSpellsBL = 0;
 
   for (const spell of spells.values()) {
-    const spellLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const spellLevel = getSpellClassLevel(spell.fields, classId) || 255;
     if (spellLevel <= 0 || spellLevel >= 255) continue;
     totalSpellsBL++;
 
@@ -38831,7 +38327,7 @@ export async function getClassSpellByCastTime(className: string, maxCastSeconds:
   let totalSpellsCT = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsCT++;
 
@@ -38896,7 +38392,7 @@ export async function getClassSpellByManaCost(className: string, minMana: number
   let totalSpellsMC = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsMC++;
 
@@ -38947,7 +38443,7 @@ export async function getClassSpellByDuration(className: string, minDurationTick
   let totalSpellsDU = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsDU++;
 
@@ -38998,7 +38494,7 @@ export async function getClassSpellByRecastTime(className: string, minRecastSeco
   let totalSpellsRC = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsRC++;
 
@@ -39090,7 +38586,7 @@ export async function getClassSpellByCategory(className: string, category: strin
   let totalSpellsCAT = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsCAT++;
 
@@ -39138,7 +38634,7 @@ export async function getClassSpellByRange(className: string, minRange: number):
   let totalSpellsRG = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsRG++;
 
@@ -39198,7 +38694,7 @@ export async function getClassSpellByEnduranceCost(className: string, minEnduran
   let totalSpellsEC = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsEC++;
 
@@ -39249,7 +38745,7 @@ export async function getClassSpellByLevelRange(className: string, minLevel: num
   let totalSpellsLR = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsLR++;
 
@@ -39371,10 +38867,10 @@ export async function getSPAClassMatrix(spaId: number): Promise<string> {
     if (!hasSPA) continue;
 
     // Check which classes can use this spell
-    for (let ci = 0; ci < 16; ci++) {
-      const level = parseInt(fields[SF.CLASS_LEVEL_START + ci]) || 255;
+    for (let ci = 0; ci < CLASS_ID_LIST.length; ci++) {
+      const level = getSpellClassLevel(fields, CLASS_ID_LIST[ci]) || 255;
       if (level <= 0 || level >= 255) continue;
-      const classId = ci + 1;
+      const classId = CLASS_ID_LIST[ci];
       if (!classData.has(classId)) {
         classData.set(classId, { count: 0, minLevel: 999, maxLevel: 0, spellNames: [] });
       }
@@ -39390,7 +38886,7 @@ export async function getSPAClassMatrix(spaId: number): Promise<string> {
 
   const lines = [`# SPA ${spaId}: ${spaName} — Class Matrix`, ''];
   lines.push(`*Which classes have spells using SPA ${spaId} (${spaName}).*`, '');
-  lines.push(`**Classes with this SPA:** ${sorted.length}/16`, '');
+  lines.push(`**Classes with this SPA:** ${sorted.length}/${CLASS_ID_LIST.length}`, '');
 
   if (sorted.length > 0) {
     lines.push('| Class | Spells | Level Range | Sample Spells |');
@@ -39489,10 +38985,11 @@ export async function getSpellDetail(spellName: string): Promise<string> {
 
   // Class levels
   const classLevels: string[] = [];
-  for (let ci = 0; ci < 16; ci++) {
-    const level = parseInt(f[SF.CLASS_LEVEL_START + ci]) || 255;
+  for (let ci = 0; ci < CLASS_ID_LIST.length; ci++) {
+    const level = getSpellClassLevel(f, CLASS_ID_LIST[ci]) || 255;
     if (level > 0 && level < 255) {
-      const className = CLASS_IDS[ci + 1] || `Class ${ci + 1}`;
+      const spellClassId = CLASS_ID_LIST[ci];
+      const className = CLASS_IDS[spellClassId] || `Class ${spellClassId}`;
       classLevels.push(`${className}: ${level}`);
     }
   }
@@ -39546,21 +39043,21 @@ export async function getClassExclusiveSpells(className: string): Promise<string
   const classId = CLASS_NAME_TO_ID[className.toLowerCase()];
   if (!classId) return `Unknown class: "${className}". Valid classes: ${Object.values(CLASS_IDS).join(', ')}`;
   const classFullName = CLASS_IDS[classId];
-  const classIndex = classId - 1;
+  const classIndex = CLASS_ID_LIST.indexOf(classId);
 
   const exclusives: { name: string; level: number; target: string; beneficial: boolean }[] = [];
   let totalSpellsEX = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsEX++;
 
     // Check if any other class also has this spell
     let otherClassHas = false;
-    for (let ci = 0; ci < 16; ci++) {
+    for (let ci = 0; ci < CLASS_ID_LIST.length; ci++) {
       if (ci === classIndex) continue;
-      const otherLevel = parseInt(spell.fields[SF.CLASS_LEVEL_START + ci]) || 255;
+      const otherLevel = getSpellClassLevel(spell.fields, CLASS_ID_LIST[ci]) || 255;
       if (otherLevel > 0 && otherLevel < 255) {
         otherClassHas = true;
         break;
@@ -39666,7 +39163,7 @@ export async function getClassNukeEfficiency(className: string): Promise<string>
   const nukes: { name: string; level: number; damage: number; mana: number; castTime: number; dps: number; dpm: number; dpsMana: number }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     const beneficial = (parseInt(spell.fields[SF.BENEFICIAL]) || 0) === 1;
     if (beneficial) continue;
@@ -39744,7 +39241,7 @@ export async function getClassHealEfficiency(className: string): Promise<string>
   const heals: { name: string; level: number; heal: number; mana: number; castTime: number; hps: number; hpm: number }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     const beneficial = (parseInt(spell.fields[SF.BENEFICIAL]) || 0) === 1;
     if (!beneficial) continue;
@@ -39821,7 +39318,7 @@ export async function getClassDoTEfficiency(className: string): Promise<string> 
   const dots: { name: string; level: number; dmgPerTick: number; ticks: number; totalDmg: number; mana: number; dmgPerMana: number; castTime: number }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     const beneficial = (parseInt(spell.fields[SF.BENEFICIAL]) || 0) === 1;
     if (beneficial) continue;
@@ -39896,7 +39393,7 @@ export async function getClassBurstDamageWindow(className: string): Promise<stri
   const nukes: { name: string; level: number; damage: number; castTime: number; recast: number }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     const beneficial = (parseInt(spell.fields[SF.BENEFICIAL]) || 0) === 1;
     if (beneficial) continue;
@@ -39971,7 +39468,7 @@ export async function getClassSustainedDPSProfile(className: string): Promise<st
   const nukes: { name: string; level: number; damage: number; castTime: number; recast: number; cycleTime: number; dps: number; mana: number }[] = [];
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     const beneficial = (parseInt(spell.fields[SF.BENEFICIAL]) || 0) === 1;
     if (beneficial) continue;
@@ -40020,10 +39517,10 @@ export async function getClassSustainedDPSProfile(className: string): Promise<st
     if (nukes.length > 40) lines.push(`| ...and ${nukes.length - 40} more | | | | | | | |`);
 
     // Also show top by level brackets
-    const endgame = nukes.filter(n => n.level >= 100);
+    const endgame = nukes.filter(n => n.level >= PROFILE_ENDGAME_LEVEL);
     if (endgame.length > 0) {
       const endSorted = [...endgame].sort((a, b) => b.dps - a.dps);
-      lines.push('', '### Top 20 Endgame (Level 100+) by Sustained DPS');
+      lines.push('', `### Top 20 Endgame (Level ${PROFILE_ENDGAME_LEVEL}+) by Sustained DPS`);
       lines.push('| Spell | Level | Damage | Cycle (s) | DPS | Mana |');
       lines.push('|:------|------:|-------:|----------:|----:|-----:|');
       for (const n of endSorted.slice(0, 20)) {
@@ -40050,7 +39547,7 @@ export async function getClassSpellByEffectValue(className: string, spaId: numbe
   let totalSpellsEV = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsEV++;
 
@@ -40116,7 +39613,7 @@ export async function getClassNewSpellsByLevelBracket(className: string): Promis
   let totalSpellsNS = 0;
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
     totalSpellsNS++;
 
@@ -40133,21 +39630,10 @@ export async function getClassNewSpellsByLevelBracket(className: string): Promis
   }
 
   // A "new" spell line appears at its minimum level; an "upgrade" appears at higher levels
-  const brackets = [
-    { label: '1–10', min: 1, max: 10 },
-    { label: '11–20', min: 11, max: 20 },
-    { label: '21–30', min: 21, max: 30 },
-    { label: '31–40', min: 31, max: 40 },
-    { label: '41–50', min: 41, max: 50 },
-    { label: '51–60', min: 51, max: 60 },
-    { label: '61–70', min: 61, max: 70 },
-    { label: '71–80', min: 71, max: 80 },
-    { label: '81–90', min: 81, max: 90 },
-    { label: '91–100', min: 91, max: 100 },
-    { label: '101–110', min: 101, max: 110 },
-    { label: '111–120', min: 111, max: 120 },
-    { label: '121+', min: 121, max: 999 }
-  ];
+  const brackets = configuredBrackets([
+    [1, 10], [11, 20], [21, 30], [31, 40], [41, 50], [51, 60], [61, 70],
+    [71, 80], [81, 90], [91, 100], [101, 110], [111, 120], [121, Number.MAX_SAFE_INTEGER],
+  ]).map(([min, max]) => ({ label: `${min}–${max}`, min, max }));
 
   const bracketNewCounts: number[] = [];
   const bracketUpgradeCounts: number[] = [];
@@ -40209,7 +39695,7 @@ export async function getClassObsoleteSpellAnalysis(className: string): Promise<
   const spellGroups = new Map<string, { name: string; level: number; mana: number; damage: number; heal: number }[]>();
 
   for (const spell of spells.values()) {
-    const level = parseInt(spell.fields[SF.CLASS_LEVEL_START + classIndex]) || 255;
+    const level = getSpellClassLevel(spell.fields, classId) || 255;
     if (level <= 0 || level >= 255) continue;
 
     const name = spell.fields[SF.NAME];

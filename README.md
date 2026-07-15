@@ -19,7 +19,7 @@ A [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that pr
 
 ### Local Game Data
 
-The primary data source, powering 386 of the 412 tools. The server parses EverQuest game files directly to provide authoritative, offline access to the full game database:
+The primary data source, powering 386 of the 412 registered tools. The server parses EverQuest game files directly to provide authoritative, offline access. Counts below describe a current Live install; Legends and custom profiles expose only capabilities validated in their own client files:
 
 - **70K+ spells** with effects, classes, categories, stacking rules, and cast messages
 - **1600+ factions** with starting values by race, class, and deity
@@ -71,7 +71,8 @@ For offline access to comprehensive game data, set the `EQ_GAME_PATH` environmen
       "command": "node",
       "args": ["/absolute/path/to/everquest-mcp/dist/index.js"],
       "env": {
-        "EQ_GAME_PATH": "/path/to/EverQuest"
+        "EQ_GAME_PATH": "/path/to/EverQuest",
+        "EQ_GAME_PROFILE": "auto"
       }
     }
   }
@@ -79,6 +80,8 @@ For offline access to comprehensive game data, set the `EQ_GAME_PATH` environmen
 ```
 
 Without this, only online database tools are available.
+
+Local parsing is version-aware. `EQ_GAME_PROFILE` accepts `auto` (the default), `live`, `legends`, or an exact bundled profile ID. An absolute `EQ_GAME_PROFILE_FILE` selects a declarative custom JSON profile and takes precedence. Unknown or ambiguous layouts disable version-sensitive local tools instead of silently applying Live mappings. Validate an installation with `npm run localdata:validate -- --game-dir /path/to/EverQuest`; see [Local game-data profiles](docs/local-data-profiles.md) for the profile contract and maintainer procedure.
 
 ## Configuration
 

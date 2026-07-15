@@ -422,12 +422,21 @@ import {
   getClassNewSpellsByLevelBracket,
   getClassObsoleteSpellAnalysis,
 } from './sources/index.js';
+import { getLocalDataContext, localCapabilityIssue } from './sources/localdata-context.js';
+
+const TOOL_LOCAL_CONTEXT = getLocalDataContext();
+const TOOL_LEVEL_CAP = TOOL_LOCAL_CONTEXT.profile.rules.levelCap;
+const TOOL_CLASS_COUNT = Object.keys(TOOL_LOCAL_CONTEXT.profile.rules.classes).length;
+const TOOL_RACE_COUNT = Object.keys(TOOL_LOCAL_CONTEXT.profile.rules.races).length;
+const TOOL_EXTERNAL_ENRICHMENT = TOOL_LOCAL_CONTEXT.profile.rules.externalEnrichment;
 
 export const tools = [
   // === MULTI-SOURCE SEARCH ===
   {
     name: 'search_all',
-    description: 'Search ALL EverQuest databases simultaneously (Allakhazam, Almar\'s Guides, EQResource, Fanra Wiki, EQ Traders, Zliz, Lucy, RaidLoot, EQInterface). Returns combined results from all sources.',
+    description: TOOL_EXTERNAL_ENRICHMENT
+      ? 'Search local EverQuest data and permitted Live web databases simultaneously, returning deduplicated combined results.'
+      : `Search local data permitted by profile ${TOOL_LOCAL_CONTEXT.profile.id}; Live web results are intentionally excluded.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -485,7 +494,7 @@ export const tools = [
   },
   {
     name: 'get_spell',
-    description: 'Get detailed information about an EverQuest spell by ID. Use search_eq first to find the spell ID.',
+    description: 'Get detailed information about an EverQuest spell by ID. Use search_spells first to find the spell ID.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1526,7 +1535,7 @@ export const tools = [
       properties: {
         race: {
           type: 'string',
-          description: 'Race name (e.g., "Human", "Dark Elf", "Iksar", "Drakkin", "Vah Shir")'
+          description: 'Race name from the selected profile (e.g., "Human", "Dark Elf", "Iksar")'
         }
       },
       required: ['race']
@@ -1847,7 +1856,7 @@ export const tools = [
         },
         race2: {
           type: 'string',
-          description: 'Second race name (e.g., "High Elf", "Drakkin")'
+          description: 'Second race name from the selected profile (e.g., "High Elf", "Iksar")'
         }
       },
       required: ['race1', 'race2']
@@ -1873,7 +1882,7 @@ export const tools = [
   },
   {
     name: 'list_all_races',
-    description: 'List all 16 playable EverQuest races with base stats, available classes, deities, and descriptions. Quick reference for character creation.',
+    description: `List all ${TOOL_RACE_COUNT} playable races for the selected local-data profile with available client metadata. Quick reference for character creation.`,
     inputSchema: {
       type: 'object',
       properties: {},
@@ -1882,7 +1891,7 @@ export const tools = [
   },
   {
     name: 'list_all_classes',
-    description: 'List all 16 EverQuest classes with type (melee/hybrid/caster), available races, spell counts, and descriptions. Quick reference for character creation.',
+    description: `List all ${TOOL_CLASS_COUNT} classes for the selected local-data profile with available client metadata and spell counts. Quick reference for character creation.`,
     inputSchema: {
       type: 'object',
       properties: {},
@@ -1933,7 +1942,7 @@ export const tools = [
         },
         level: {
           type: 'number',
-          description: 'Character level to check (1-125)'
+          description: `Character level to check (1-${TOOL_LEVEL_CAP})`
         }
       },
       required: ['class', 'level']
@@ -2362,7 +2371,7 @@ export const tools = [
         },
         level: {
           type: 'number',
-          description: 'Level to compare at (default: 125)'
+          description: `Level to compare at (default: ${TOOL_LEVEL_CAP})`
         }
       },
       required: ['class1', 'class2']
@@ -2370,13 +2379,13 @@ export const tools = [
   },
   {
     name: 'get_base_stat_overview',
-    description: 'Overview of all 16 classes\' base HP, mana, endurance, and regen at a specific level — ranked by HP with mana rankings.',
+    description: `Overview of all ${TOOL_CLASS_COUNT} classes' base HP, mana, endurance, and regen at a specific level — ranked by HP with mana rankings.`,
     inputSchema: {
       type: 'object',
       properties: {
         level: {
           type: 'number',
-          description: 'Character level to show stats for (1-125)'
+          description: `Character level to show stats for (1-${TOOL_LEVEL_CAP})`
         }
       },
       required: ['level']
@@ -2393,7 +2402,7 @@ export const tools = [
   },
   {
     name: 'get_skill_overview',
-    description: 'Overview of all EverQuest skills with a class-skill matrix — shows which classes can use each combat and magic skill at level 125, plus skills-per-class rankings.',
+    description: `Overview of all EverQuest skills with a class-skill matrix at level ${TOOL_LEVEL_CAP}, plus skills-per-class rankings.`,
     inputSchema: {
       type: 'object',
       properties: {},
@@ -2416,7 +2425,7 @@ export const tools = [
   },
   {
     name: 'get_race_stat_comparison',
-    description: 'All 16 playable races\' starting stats in one comparison table — sorted by total stats, per-stat rankings (best race for STR/STA/etc.), and stat spread analysis.',
+    description: `All ${TOOL_RACE_COUNT} playable races' starting stats in one comparison table — sorted by total stats, per-stat rankings, and stat spread analysis.`,
     inputSchema: {
       type: 'object',
       properties: {},
@@ -2434,7 +2443,7 @@ export const tools = [
   },
   {
     name: 'get_class_comparison_matrix',
-    description: 'Compare all 16 classes side by side — spell count, beneficial spell %, skill count, base HP/mana at 125, pet availability, and rankings.',
+    description: `Compare all ${TOOL_CLASS_COUNT} classes side by side — spell count, beneficial spell %, skill count, base HP/mana at ${TOOL_LEVEL_CAP}, pet availability, and rankings.`,
     inputSchema: {
       type: 'object',
       properties: {},
@@ -2465,11 +2474,11 @@ export const tools = [
   },
   {
     name: 'get_ac_mitigation_comparison',
-    description: 'Compare AC soft caps and soft cap multipliers across all 16 classes at a given level. Shows armor tier groupings (Plate/Chain/Leather/Light) and rankings.',
+    description: `Compare AC soft caps and soft cap multipliers across all ${TOOL_CLASS_COUNT} classes at a given level. Shows armor tier groupings and rankings.`,
     inputSchema: {
       type: 'object',
       properties: {
-        level: { type: 'number', description: 'Character level to compare (default: 125)' }
+        level: { type: 'number', description: `Character level to compare (default: ${TOOL_LEVEL_CAP})` }
       },
       required: []
     }
@@ -2594,7 +2603,7 @@ export const tools = [
   },
   {
     name: 'get_resist_type_comparison',
-    description: 'Resist type distribution matrix across all 16 classes — shows how many detrimental spells each class has per resist type, with dominant resist type per class.',
+    description: `Resist type distribution matrix across all ${TOOL_CLASS_COUNT} classes, with dominant resist type per class.`,
     inputSchema: {
       type: 'object',
       properties: {},
@@ -2980,7 +2989,7 @@ export const tools = [
       properties: {
         level: {
           type: 'number',
-          description: 'Character level (1-125)'
+          description: `Character level (1-${TOOL_LEVEL_CAP})`
         }
       },
       required: ['level']
@@ -3011,7 +3020,7 @@ export const tools = [
   },
   {
     name: 'get_class_comparison_radar',
-    description: 'Class comparison radar — all 16 classes scored 0-100 across 8 dimensions (Heal, Tank, Nuke, CC, Utility, Buff, Pets, Mobility) with top class per dimension and archetype summaries.',
+    description: `Class comparison radar — all ${TOOL_CLASS_COUNT} classes scored across 8 dimensions with top-class and archetype summaries.`,
     inputSchema: {
       type: 'object',
       properties: {},
@@ -3038,7 +3047,7 @@ export const tools = [
   },
   {
     name: 'get_class_endgame_profile',
-    description: 'Class endgame profile at level 125 — base stats, AC mitigation, all skill caps, spell book summary (categories, level distribution, unique SPAs), role assessment, and resource profile.',
+    description: `Class endgame profile at level ${TOOL_LEVEL_CAP} — base stats, AC mitigation, skill caps, spell book summary, role assessment, and resource profile.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -3061,7 +3070,7 @@ export const tools = [
   },
   {
     name: 'get_mercenary_class_synergy',
-    description: 'Mercenary-class synergy guide — recommended mercenary type for each of 16 classes based on role gaps (heal/tank/DPS weakness analysis).',
+    description: `Mercenary-class synergy guide for each of ${TOOL_CLASS_COUNT} classes based on role gaps.`,
     inputSchema: {
       type: 'object',
       properties: {},
@@ -3206,7 +3215,7 @@ export const tools = [
   },
   {
     name: 'get_spell_debuff_comparison_by_class',
-    description: 'Spell debuff comparison — compare all 16 classes\' debuff arsenals (Slow, Root, Stun, Mez, Charm, Snare, DoT, Mana Drain, Fear, Blind, Silence, Dispel) with rankings and diversity.',
+    description: `Spell debuff comparison across all ${TOOL_CLASS_COUNT} classes with rankings and diversity.`,
     inputSchema: {
       type: 'object',
       properties: {},
@@ -3215,7 +3224,7 @@ export const tools = [
   },
   {
     name: 'get_content_progression_pathway',
-    description: 'Content progression pathway — milestone levels (1-125) showing new spells, zones, and cumulative content at each tier with spell density chart.',
+    description: `Content progression pathway — milestone levels 1-${TOOL_LEVEL_CAP} showing new spells, zones, and cumulative content.`,
     inputSchema: {
       type: 'object',
       properties: {},
@@ -3233,7 +3242,7 @@ export const tools = [
   },
   {
     name: 'get_class_healing_comparison_matrix',
-    description: 'Class healing comparison — compare healing capabilities across all 16 classes (Direct, HoT, Group, Cure, Resurrect) with role classification.',
+    description: `Class healing comparison across all ${TOOL_CLASS_COUNT} classes with role classification.`,
     inputSchema: {
       type: 'object',
       properties: {},
@@ -3288,7 +3297,7 @@ export const tools = [
   },
   {
     name: 'get_class_pet_comparison_matrix',
-    description: 'Class pet comparison — compare pet capabilities across all 16 classes (Summon, Charm, Swarm, Pet Buffs) with tier classification.',
+    description: `Class pet comparison across all ${TOOL_CLASS_COUNT} classes with tier classification.`,
     inputSchema: {
       type: 'object',
       properties: {},
@@ -3614,7 +3623,7 @@ export const tools = [
       properties: {
         race_name: {
           type: 'string',
-          description: 'Race name (e.g., "Human", "Dark Elf", "Drakkin", "Iksar")'
+          description: 'Race name from the selected profile (e.g., "Human", "Dark Elf", "Iksar")'
         }
       },
       required: ['race_name']
@@ -3679,7 +3688,7 @@ export const tools = [
   },
   {
     name: 'get_skill_cap_cross_class_comparison',
-    description: 'Skill cap cross-class comparison — compares a specific skill (e.g. "Defense", "Dodge", "Backstab") across all 16 classes with progression, growth analysis, and proficiency tiers.',
+    description: `Skill cap cross-class comparison across all ${TOOL_CLASS_COUNT} classes with progression, growth analysis, and proficiency tiers.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -3769,7 +3778,7 @@ export const tools = [
   },
   {
     name: 'get_class_utility_spell_comparison',
-    description: 'Cross-class utility spell comparison matrix — resurrect, gate, summon, bind, invis, levitate, water breathing, dispel, cure, illusion, FD, pacify, regen, damage shield, haste availability across all 16 classes with diversity ranking.',
+    description: `Cross-class utility spell comparison matrix across all ${TOOL_CLASS_COUNT} classes with diversity ranking.`,
     inputSchema: { type: 'object', properties: {} }
   },
   {
@@ -3829,7 +3838,7 @@ export const tools = [
   },
   {
     name: 'get_spell_slow_haste_comparison',
-    description: 'Cross-class slow and haste spell comparison — spell counts, max slow/haste percentages, strongest slow/haste spells across all 16 classes.',
+    description: `Cross-class slow and haste spell comparison across all ${TOOL_CLASS_COUNT} classes.`,
     inputSchema: { type: 'object', properties: {} }
   },
   {
@@ -4533,7 +4542,7 @@ export const tools = [
   },
   {
     name: 'get_class_level_cap_progression',
-    description: 'Level cap progression for a class — shows spell count growth at each historical EQ level cap (50, 60, 65, 70, ..., 125), expansion eras, and biggest growth jumps.',
+    description: 'Level-cap progression for a class using historical rules supplied by the selected profile.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -4687,7 +4696,7 @@ export const tools = [
   },
   {
     name: 'get_class_spell_duration_breakdown',
-    description: 'Spell duration breakdown — categorizes spells by duration (instant, short, medium, long, permanent) at level 100 reference with formula distribution.',
+    description: `Spell duration breakdown — categorizes spells by duration at the selected profile's level ${Math.min(100, TOOL_LEVEL_CAP)} reference with formula distribution.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -4860,7 +4869,7 @@ export const tools = [
   },
   {
     name: 'get_class_spell_global_ranking',
-    description: 'Global class ranking — where this class ranks among all 16 classes on total spells, SPAs, damage, healing, and more.',
+    description: `Global class ranking among all ${TOOL_CLASS_COUNT} classes on total spells, SPAs, damage, healing, and more.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -5048,7 +5057,7 @@ export const tools = [
   },
   {
     name: 'get_spa_class_matrix',
-    description: 'SPA class matrix — shows which of the 16 classes have spells using a specific SPA ID, with counts and level ranges.',
+    description: `SPA class matrix — shows which of the ${TOOL_CLASS_COUNT} classes have spells using a specific SPA ID.`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -5217,7 +5226,7 @@ export const tools = [
   },
   {
     name: 'get_local_data_status',
-    description: 'Show status of local EverQuest game data integration - which data files are loaded and available.',
+    description: 'Show the selected local-data profile, schema signature, level/race/class rules, validation findings, capabilities, and loaded caches.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -5234,6 +5243,12 @@ export const tools = [
     }
   },
 ];
+
+const firstLocalTool = tools.findIndex(tool => tool.name === 'get_spell_data');
+const LOCAL_TOOL_NAMES = new Set(
+  tools.slice(firstLocalTool).map(tool => tool.name).filter(name => name !== 'list_sources')
+);
+const COMBINED_LOCAL_TOOL_NAMES = new Set(['search_all', 'search_spells', 'search_zones', 'get_spell', 'get_zone']);
 
 // === FORMATTERS ===
 
@@ -5598,9 +5613,16 @@ function formatQuest(quest: QuestData): string {
 
 function formatSources(): string {
   const lines = ['# Available EverQuest Data Sources', ''];
+  lines.push(TOOL_EXTERNAL_ENRICHMENT
+    ? 'The selected profile permits Live web enrichment in combined searches.'
+    : 'The external sites listed below are EverQuest Live sources. Their source-specific tools remain available, but combined searches for this profile use local data only.', '');
 
   const sourceInfo = [
-    { name: 'Local Game Data', specialty: 'Authoritative offline data from EQ game files: spells (70K+ with 500+ effect types & categories), zones, skill caps, class stats, achievements, factions (1600+), AA abilities (2700+), combat abilities (950), mercenaries (4200+ with stances & abilities), AC mitigation, spell stacking, map POIs (34K+), lore (50 stories), game strings (7K), Overseer agents (300+ with archetypes, jobs & traits) & quests (800+ with slots, incapacitations & outcomes), race/class info (16/16 with starting city lore & Drakkin heritages), deities (17 with lore), stats, tributes (266), alt currencies (54), item effects (1100+), creature/NPC race types (980+), banner/campsite categories, expansion list (33), game events/bulletins (550+)', url: isGameDataAvailable() ? 'Available' : 'Not found (set EQ_GAME_PATH env var)' },
+    {
+      name: `Local Game Data (${TOOL_LOCAL_CONTEXT.profile.id})`,
+      specialty: `Authoritative offline client data validated for ${TOOL_LOCAL_CONTEXT.profile.displayName}; level cap ${TOOL_LEVEL_CAP}. Capability availability is reported by get_local_data_status.`,
+      url: isGameDataAvailable() ? 'Available' : 'Not found or profile validation failed',
+    },
     { name: 'Allakhazam', specialty: 'Primary database - spells, items, NPCs, zones, quests', url: 'https://everquest.allakhazam.com' },
     { name: "Almar's Guides", specialty: 'Quest walkthroughs, epic guides, leveling guides', url: 'https://www.almarsguides.com/eq' },
     { name: 'EQResource', specialty: 'Modern expansion content, progression, spells database', url: 'https://eqresource.com' },
@@ -5627,7 +5649,9 @@ function formatSources(): string {
   lines.push('---');
   lines.push(`*Cache: ${stats.size}/${stats.maxSize} entries, ${stats.ttlMinutes} min TTL*`);
   lines.push('');
-  lines.push('Use `search_all` to search all sources at once, or use source-specific tools for targeted searches.');
+  lines.push(TOOL_EXTERNAL_ENRICHMENT
+    ? 'Use `search_all` for permitted combined results, or use source-specific tools for targeted searches.'
+    : 'Use `search_all` for profile-permitted local results. Use an external source-specific tool only when Live EverQuest data is intentionally wanted.');
 
   return lines.join('\n');
 }
@@ -5652,6 +5676,17 @@ function validateId(args: Record<string, unknown>): string | null {
 
 export async function handleToolCall(name: string, args: Record<string, unknown>): Promise<string> {
   try {
+    if (name !== 'get_local_data_status' && (LOCAL_TOOL_NAMES.has(name) || COMBINED_LOCAL_TOOL_NAMES.has(name))) {
+      const issue = localCapabilityIssue(name);
+      if (issue) return issue;
+    }
+    if (LOCAL_TOOL_NAMES.has(name)) {
+      const outOfRange = Object.entries(args).find(([key, value]) =>
+        /(^|_)level($|_)/.test(key) && typeof value === 'number' && (value < 1 || value > TOOL_LEVEL_CAP)
+      );
+      if (outOfRange) return `Error: "${outOfRange[0]}" must be between 1 and ${TOOL_LEVEL_CAP} for profile ${TOOL_LOCAL_CONTEXT.profile.id}`;
+    }
+    const allowExternalEnrichment = getLocalDataContext().profile.rules.externalEnrichment;
     switch (name) {
       // Multi-source searches
       case 'search_all': {
@@ -5669,7 +5704,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
           searchFactions(query).catch(() => [] as SearchResult[]),
           searchCombatAbilities(query).catch(() => [] as SearchResult[]),
           searchTributes(query).catch(() => [] as SearchResult[]),
-          searchAll(query).catch(() => [] as SearchResult[]),
+          allowExternalEnrichment ? searchAll(query).catch(() => [] as SearchResult[]) : Promise.resolve([] as SearchResult[]),
         ]);
         const localResults = [
           ...localSpells.slice(0, 5),
@@ -5719,7 +5754,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         // Search both local and web sources
         const [localResults, webResults] = await Promise.all([
           searchLocalSpells(query).catch(() => [] as SearchResult[]),
-          allakhazam.searchSpells(query).catch(() => [] as SearchResult[]),
+          allowExternalEnrichment ? allakhazam.searchSpells(query).catch(() => [] as SearchResult[]) : Promise.resolve([] as SearchResult[]),
         ]);
         // Merge: local results first, then web results (deduped by name)
         const seen = new Set(localResults.map(r => r.name.toLowerCase()));
@@ -5749,7 +5784,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         const query = (args.query as string).trim();
         const [localResults, webResults] = await Promise.all([
           searchLocalZones(query).catch(() => [] as SearchResult[]),
-          allakhazam.searchZones(query).catch(() => [] as SearchResult[]),
+          allowExternalEnrichment ? allakhazam.searchZones(query).catch(() => [] as SearchResult[]) : Promise.resolve([] as SearchResult[]),
         ]);
         const seen = new Set(localResults.map(r => r.name.toLowerCase()));
         const merged = [...localResults, ...webResults.filter(r => !seen.has(r.name.toLowerCase()))];
@@ -5764,7 +5799,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         const localSpell = await getLocalSpell(id).catch(() => null);
         if (localSpell) {
           // Also try web for supplementary info (effects descriptions, etc.)
-          const webSpell = await allakhazam.getSpell(id).catch(() => null);
+          const webSpell = allowExternalEnrichment ? await allakhazam.getSpell(id).catch(() => null) : null;
           if (webSpell) {
             // Merge: prefer local data but add web-only fields
             if (!localSpell.effects?.length && webSpell.effects?.length) {
@@ -5778,6 +5813,9 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
             }
           }
           return formatSpell(localSpell);
+        }
+        if (!allowExternalEnrichment) {
+          return `Spell with ID ${id} was not found in local profile ${getLocalDataContext().profile.id}; Live web fallback is disabled.`;
         }
         const spell = await allakhazam.getSpell(id);
         if (!spell) {
@@ -5815,7 +5853,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         // Try both local and web data
         const [localZone, rawWebZone] = await Promise.all([
           getLocalZone(id).catch(() => null),
-          allakhazam.getZone(id).catch(() => null),
+          allowExternalEnrichment ? allakhazam.getZone(id).catch(() => null) : Promise.resolve(null),
         ]);
         // Filter out invalid web results (e.g., "Not Found" placeholder pages)
         const webZone = rawWebZone && rawWebZone.name && !rawWebZone.name.toLowerCase().includes('not found') ? rawWebZone : null;
@@ -6474,7 +6512,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
         const className = typeof args.class === 'string' ? args.class.trim() : '';
         const level = typeof args.level === 'number' ? args.level : parseInt(String(args.level)) || 0;
         if (!className) return 'Error: "class" parameter is required';
-        if (!level || level < 1) return 'Error: "level" parameter is required (1-125)';
+        if (!level || level < 1 || level > TOOL_LEVEL_CAP) return `Error: "level" parameter is required (1-${TOOL_LEVEL_CAP})`;
         return getClassAbilitiesAtLevel(className, level);
       }
 
@@ -6672,7 +6710,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
 
       case 'get_base_stat_overview': {
         const level = typeof args.level === 'number' ? args.level : 0;
-        if (!level || level < 1) return 'Error: "level" parameter is required (1-125)';
+        if (!level || level < 1 || level > TOOL_LEVEL_CAP) return `Error: "level" parameter is required (1-${TOOL_LEVEL_CAP})`;
         return getBaseStatOverview(level);
       }
 
@@ -6947,7 +6985,7 @@ export async function handleToolCall(name: string, args: Record<string, unknown>
 
       case 'get_level_content_guide': {
         const level = typeof args.level === 'number' ? args.level : parseInt(String(args.level));
-        if (isNaN(level)) return 'Error: "level" parameter is required (1-125)';
+        if (isNaN(level) || level < 1 || level > TOOL_LEVEL_CAP) return `Error: "level" parameter is required (1-${TOOL_LEVEL_CAP})`;
         return getLevelContentGuide(level);
       }
 
