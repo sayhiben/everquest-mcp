@@ -1,8 +1,9 @@
-import { mkdtempSync, writeFileSync } from 'fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { spawnSync } from 'child_process';
 import {
+  BUNDLED_PROFILES,
   LEGENDS_2026_07_PROFILE,
   LIVE_CURRENT_PROFILE,
   parseCustomProfile,
@@ -25,8 +26,11 @@ function makeInstall(name: string, options: {
   fieldCount: number;
   classStart: number;
   maximumLevel: number;
+  playableCap?: number;
   effectColumn?: number;
   marker?: string;
+  requiredDbTypes?: number[];
+  transformRow?: (fields: string[], row: number) => void;
 }): string {
   const directory = mkdtempSync(join(tmpdir(), `${name}-`));
   const rows: string[] = [];
@@ -35,7 +39,7 @@ function makeInstall(name: string, options: {
     fields[0] = String(row + 1);
     fields[1] = `Fabricated Spell ${row + 1}`;
     for (let index = 0; index < 16; index++) {
-      fields[options.classStart + index] = (row + index) % 3 === 0
+      fields[options.classStart + index] = (row + index) % 2 === 0
         ? '255'
         : String(row === 0 && index === 1 ? options.maximumLevel : Math.min(options.maximumLevel, 1 + row));
     }
@@ -46,29 +50,43 @@ function makeInstall(name: string, options: {
           ? '1|999999|42|0|0'
           : '1|0|10|0|100';
     }
+    options.transformRow?.(fields, row);
     rows.push(fields.join('^'));
   }
   writeFileSync(join(directory, 'spells_us.txt'), rows.join('\n'));
+  const dbTypes = options.requiredDbTypes ?? [5, 6, 11];
+  writeFileSync(join(directory, 'dbstr_us.txt'), dbTypes.map(type => `1^${type}^Fabricated type ${type}^`).join('\n'));
+  writeFileSync(join(directory, 'eqstr_us.txt'), '1 Fabricated client string');
   if (options.marker) writeFileSync(join(directory, 'LaunchPad.ini'), options.marker);
+  if (options.playableCap !== undefined) {
+    const achievementDirectory = join(directory, 'Resources', 'Achievements');
+    mkdirSync(achievementDirectory, { recursive: true });
+    const caps = Array.from({ length: options.playableCap }, (_, index) =>
+      `1^1^Meet or Exceed the Level Cap (${index + 1})^Fabricated local evidence`
+    );
+    writeFileSync(join(achievementDirectory, 'AchievementComponentsClient.txt'), caps.join('\n'));
+  }
   return directory;
 }
 
 function run(): void {
   assert(resolveBundledProfile('live')?.id === 'live-current', 'live alias should be stable');
   assert(resolveBundledProfile('legends')?.id === 'legends-2026-07', 'legends alias should be stable');
-  assert(LIVE_CURRENT_PROFILE.rules.levelCap === 125, 'Live cap should remain 125');
+  assert(LIVE_CURRENT_PROFILE.rules.levelCap === 130, 'Shattering of Ro Live cap should be 130');
   assert(LEGENDS_2026_07_PROFILE.rules.levelCap === 50, 'Legends cap should be 50');
   assert(Object.values(LEGENDS_2026_07_PROFILE.rules.races).includes('Kerran'), 'Legends should include Kerran');
   assert(!Object.values(LEGENDS_2026_07_PROFILE.rules.races).includes('Drakkin'), 'Legends should keep Drakkin inactive');
 
-  const livePath = makeInstall('everquest-live', { fieldCount: 80, classStart: 36, maximumLevel: 125, effectColumn: 79 });
+  const livePath = makeInstall('everquest-live', { fieldCount: 166, classStart: 36, maximumLevel: 130, effectColumn: 165 });
   const live = resolveLocalDataContext({ gamePath: livePath, requestedProfile: 'auto', profileFile: '' });
   assert(live.diagnostics.status === 'valid' && live.profile.id === 'live-current', 'auto-selection should recognize Live evidence');
 
   const legendsPath = makeInstall('EverQuest Legends', {
+    rows: 60,
     fieldCount: 173,
     classStart: 36,
-    maximumLevel: 50,
+    maximumLevel: 130,
+    playableCap: 50,
     effectColumn: 172,
     marker: 'Product=EverQuest Legends',
   });
@@ -125,17 +143,26 @@ function run(): void {
   assert(profileAwareOutputProcess.stdout.includes('historicalExpansions') && !profileAwareOutputProcess.stdout.includes('Classic/Kunark'), 'Legends must reject Live expansion-era analysis');
   const savedGamePath = process.env.EQ_GAME_PATH;
   const savedProfile = process.env.EQ_GAME_PROFILE;
+  const savedProfileFile = process.env.EQ_GAME_PROFILE_FILE;
   process.env.EQ_GAME_PATH = legendsPath;
   process.env.EQ_GAME_PROFILE = 'legends';
   resetLocalDataContextForTests();
-  assert(localCapabilityIssue('search_overseer_minions')?.includes('does not support') === true, 'missing capabilities should return a specific explanation');
+  assert(localCapabilityIssue('search_overseer_agents')?.includes('does not support') === true, 'missing capabilities should return a specific explanation');
   assert(localCapabilityIssue('get_class_spells_by_expansion')?.includes('historicalExpansions') === true, 'Legends should reject Live expansion-era assumptions');
   assert(localCapabilityIssue('search_spells') === undefined, 'combined searches should remain available under the profile enrichment policy');
   if (savedGamePath === undefined) delete process.env.EQ_GAME_PATH; else process.env.EQ_GAME_PATH = savedGamePath;
   if (savedProfile === undefined) delete process.env.EQ_GAME_PROFILE; else process.env.EQ_GAME_PROFILE = savedProfile;
+  if (savedProfileFile === undefined) delete process.env.EQ_GAME_PROFILE_FILE; else process.env.EQ_GAME_PROFILE_FILE = savedProfileFile;
   resetLocalDataContextForTests();
 
-  const shiftedPath = makeInstall('unknown-shift', { fieldCount: 90, classStart: 37, maximumLevel: 50, effectColumn: 89 });
+  const shiftedPath = makeInstall('unknown-shift', {
+    fieldCount: 173,
+    classStart: 37,
+    maximumLevel: 50,
+    effectColumn: 172,
+    transformRow: fields => { fields[29] = '1'; },
+  });
+  appendFileSync(join(shiftedPath, 'dbstr_us.txt'), '\n1^77^Fabricated Custom Resist^');
   const oldProfile = resolveLocalDataContext({ gamePath: shiftedPath, requestedProfile: 'live-current', profileFile: '' });
   assert(oldProfile.diagnostics.status === 'invalid', 'old profile must fail a shifted class window');
   const mismatchProcess = spawnSync(process.execPath, ['--input-type=module', '-e',
@@ -157,24 +184,170 @@ function run(): void {
     extends: 'live-current',
     schema: {
       spellFields: { CLASS_LEVEL_START: 37, CLASS_LEVEL_END: 52 },
+      effectLocator: { mode: 'last-pipe-field', expectedColumn: 172 },
       dbStringTypes: { RESIST_TYPE: 77 },
     },
     rules: { levelCap: 50 },
-    validation: { minimumSpellFields: 53 },
+    validation: { minimumSpellFields: 173 },
   }));
   const custom = resolveLocalDataContext({ gamePath: shiftedPath, profileFile: customProfilePath, requestedProfile: 'legends' });
   assert(custom.diagnostics.status === 'valid', 'custom profile should validate the shifted fixture');
   assert(custom.profile.schema.dbStringTypes.RESIST_TYPE === 77, 'custom DB-string override should be inherited');
   assert(custom.profile.rules.levelCap === 50, 'custom rule override should be inherited');
   assert(custom.classIds.join(',') === LIVE_CURRENT_PROFILE.schema.classOrder.join(','), 'custom profiles should inherit explicit class-column order');
+  const customDbProcess = spawnSync(process.execPath, ['--input-type=module', '-e',
+    "import { getLocalSpell } from './dist/sources/localdata.js'; console.log((await getLocalSpell('1'))?.resist);"], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    env: { ...process.env, EQ_GAME_PATH: shiftedPath, EQ_GAME_PROFILE: 'auto', EQ_GAME_PROFILE_FILE: customProfilePath },
+  });
+  assert(customDbProcess.status === 0 && customDbProcess.stdout.includes('Fabricated Custom Resist'), 'custom DB-string type overrides should affect parsing without a rebuild');
 
   const unknown = resolveLocalDataContext({ gamePath: shiftedPath, requestedProfile: 'auto', profileFile: '' });
   assert(unknown.diagnostics.status === 'invalid', 'unknown shifted layouts should fail closed');
 
-  const ambiguousPath = makeInstall('ambiguous', { rows: 5, fieldCount: 80, classStart: 36, maximumLevel: 50 });
-  const ambiguous = resolveLocalDataContext({ gamePath: ambiguousPath, requestedProfile: 'auto', profileFile: '' });
-  assert(ambiguous.diagnostics.status === 'invalid', 'ambiguous auto-selection should fail closed');
-  assert(ambiguous.diagnostics.checks.some(check => check.id === 'profile-auto-selection'), 'ambiguity should be explicit');
+  const unidentifiablePath = makeInstall('unidentifiable', { rows: 5, fieldCount: 166, classStart: 36, maximumLevel: 50 });
+  const unidentifiable = resolveLocalDataContext({ gamePath: unidentifiablePath, requestedProfile: 'auto', profileFile: '' });
+  assert(unidentifiable.diagnostics.status === 'invalid', 'an installation with no usable effect structure should fail closed');
+  assert(unidentifiable.diagnostics.checks.some(check => check.id === 'profile-auto-selection'), 'unknown auto-selection should be explicit');
+
+  const mutableRegistry = BUNDLED_PROFILES as Record<string, typeof LIVE_CURRENT_PROFILE>;
+  mutableRegistry['live-ambiguous-fixture'] = {
+    ...LIVE_CURRENT_PROFILE,
+    id: 'live-ambiguous-fixture',
+    displayName: 'Live Ambiguous Test Fixture',
+  };
+  try {
+    const ambiguous = resolveLocalDataContext({ gamePath: livePath, requestedProfile: 'auto', profileFile: '' });
+    assert(ambiguous.diagnostics.status === 'invalid', 'multiple compatible bundled profiles must fail closed');
+    assert(ambiguous.diagnostics.checks.some(check => check.id === 'profile-auto-selection' && check.detail.includes('ambiguous')), 'ambiguous auto-selection should be explicit');
+  } finally {
+    delete mutableRegistry['live-ambiguous-fixture'];
+  }
+
+  const lateShiftPath = makeInstall('late-shift', {
+    rows: 1500,
+    fieldCount: 166,
+    classStart: 36,
+    maximumLevel: 130,
+    effectColumn: 165,
+  });
+  const lateShiftRows = readFileSync(join(lateShiftPath, 'spells_us.txt'), 'utf8').split('\n');
+  for (let row = 1200; row < lateShiftRows.length; row++) {
+    const fields = lateShiftRows[row].split('^');
+    fields[36] = 'shifted';
+    lateShiftRows[row] = fields.join('^');
+  }
+  writeFileSync(join(lateShiftPath, 'spells_us.txt'), lateShiftRows.join('\n'));
+  const lateInspection = inspectLocalDataStructure(lateShiftPath);
+  assert(lateInspection.sampledRows === 1500, 'structural inspection must scan the complete spell file');
+  const lateShift = resolveLocalDataContext({ gamePath: lateShiftPath, requestedProfile: 'live', profileFile: '' });
+  assert(lateShift.diagnostics.status === 'invalid', 'a schema shift after the first 1,000 rows must be detected');
+
+  const sparseEffectsPath = makeInstall('sparse-effects', {
+    rows: 100,
+    fieldCount: 166,
+    classStart: 36,
+    maximumLevel: 130,
+    effectColumn: 165,
+    transformRow: (fields, row) => { if (row > 0) fields[165] = 'x'; },
+  });
+  const sparseEffects = resolveLocalDataContext({ gamePath: sparseEffectsPath, requestedProfile: 'live', profileFile: '' });
+  assert(sparseEffects.diagnostics.status === 'invalid', 'one effect-bearing row must not validate an otherwise incompatible file');
+  assert(sparseEffects.diagnostics.checks.some(check => check.id === 'spell-effect-encoding' && !check.passed), 'effect coverage failure should be explicit');
+
+  const missingDbTypePath = makeInstall('missing-db-type', {
+    fieldCount: 166,
+    classStart: 36,
+    maximumLevel: 130,
+    effectColumn: 165,
+    requiredDbTypes: [5, 6],
+  });
+  const missingDbType = resolveLocalDataContext({ gamePath: missingDbTypePath, requestedProfile: 'live', profileFile: '' });
+  assert(missingDbType.diagnostics.status === 'invalid', 'missing required DB-string types must invalidate the schema');
+  assert(missingDbType.diagnostics.capabilities.strings === false, 'missing required DB strings must disable string-backed tools');
+
+  process.env.EQ_GAME_PATH = missingDbTypePath;
+  process.env.EQ_GAME_PROFILE = 'live';
+  delete process.env.EQ_GAME_PROFILE_FILE;
+  resetLocalDataContextForTests();
+  assert(localCapabilityIssue('search_game_strings') === undefined, 'self-describing eqstr data should remain usable when the spell profile is invalid');
+  assert(localCapabilityIssue('get_spell_data')?.includes('did not validate') === true, 'version-sensitive spell tools must remain disabled when required DB types are missing');
+  if (savedGamePath === undefined) delete process.env.EQ_GAME_PATH; else process.env.EQ_GAME_PATH = savedGamePath;
+  if (savedProfile === undefined) delete process.env.EQ_GAME_PROFILE; else process.env.EQ_GAME_PROFILE = savedProfile;
+  if (savedProfileFile === undefined) delete process.env.EQ_GAME_PROFILE_FILE; else process.env.EQ_GAME_PROFILE_FILE = savedProfileFile;
+  resetLocalDataContextForTests();
+
+  const stableSignatureBefore = resolveLocalDataContext({ gamePath: livePath, requestedProfile: 'live', profileFile: '' }).diagnostics.schemaSignature;
+  appendFileSync(join(livePath, 'dbstr_us.txt'), '\n999^999^Unrelated patch content^');
+  const stableSignatureAfter = resolveLocalDataContext({ gamePath: livePath, requestedProfile: 'live', profileFile: '' }).diagnostics.schemaSignature;
+  assert(stableSignatureBefore === stableSignatureAfter, 'compatible content patches must not change the schema signature');
+
+  const reorderedPath = makeInstall('reordered-classes', {
+    fieldCount: 166,
+    classStart: 36,
+    maximumLevel: 130,
+    effectColumn: 165,
+    transformRow: (fields, row) => {
+      if (row !== 0) return;
+      fields[1] = 'Cleric Only Custom Proc';
+      for (let index = 36; index <= 51; index++) fields[index] = '255';
+      fields[36] = '5';
+      fields[165] = '1|999|2|0|0';
+    },
+  });
+  const reorderedProfilePath = join(reorderedPath, 'reordered-profile.json');
+  writeFileSync(reorderedProfilePath, JSON.stringify({
+    schemaVersion: 1,
+    id: 'reordered-classes-profile',
+    family: 'custom',
+    displayName: 'Reordered Classes Profile',
+    extends: 'live-current',
+    schema: {
+      classOrder: [2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+      spaOverrides: {
+        999: { name: 'Custom Proc Effect', valueKind: 'spellReference', semanticTags: [] },
+      },
+      analysisSpaGroups: {
+        getSpellProcEffectAnalysis: { 'Custom Proc': [999] },
+      },
+    },
+  }));
+  const reordered = resolveLocalDataContext({ gamePath: reorderedPath, profileFile: reorderedProfilePath });
+  assert(reordered.diagnostics.status === 'valid', 'a valid custom class order and SPA mapping should resolve');
+  const reorderedProcess = spawnSync(process.execPath, ['--input-type=module', '-e',
+    "import { getExclusiveSpells, getSpellProcEffectAnalysis, getZoneMapPOIs } from './dist/sources/localdata.js'; console.log(await getExclusiveSpells('Cleric')); console.log(await getSpellProcEffectAnalysis('Cleric')); console.log(await getZoneMapPOIs('fabricatedzone'));"], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    env: { ...process.env, EQ_GAME_PATH: reorderedPath, EQ_GAME_PROFILE: 'auto', EQ_GAME_PROFILE_FILE: reorderedProfilePath },
+  });
+  assert(reorderedProcess.status === 0, `custom profile smoke process should succeed: ${reorderedProcess.stderr}`);
+  assert(reorderedProcess.stdout.includes('Cleric Only Custom Proc'), 'class tools must honor the profile class-column order');
+  assert(reorderedProcess.stdout.includes('Custom Proc'), 'derived SPA analyses must honor profile-owned mappings');
+
+  const rootMapDirectory = join(reorderedPath, 'Brewall Maps');
+  mkdirSync(rootMapDirectory, { recursive: true });
+  writeFileSync(join(rootMapDirectory, 'fabricatedzone.txt'), 'P 1, 2, 3, 255, 255, 255, 2, Fabricated Landmark');
+  const mapContext = resolveLocalDataContext({ gamePath: reorderedPath, profileFile: reorderedProfilePath });
+  assert(mapContext.diagnostics.capabilities.maps === true, 'root Brewall Maps directories should enable map capability');
+  const mapProcess = spawnSync(process.execPath, ['--input-type=module', '-e',
+    "import { getZoneMapPOIs } from './dist/sources/localdata.js'; console.log(await getZoneMapPOIs('fabricatedzone'));"], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    env: { ...process.env, EQ_GAME_PATH: reorderedPath, EQ_GAME_PROFILE: 'auto', EQ_GAME_PROFILE_FILE: reorderedProfilePath },
+  });
+  assert(mapProcess.status === 0 && mapProcess.stdout.includes('Fabricated Landmark'), 'map loading must use the same profile directories as capability validation');
+
+  process.env.EQ_GAME_PATH = reorderedPath;
+  process.env.EQ_GAME_PROFILE_FILE = reorderedProfilePath;
+  process.env.EQ_GAME_PROFILE = 'auto';
+  resetLocalDataContextForTests();
+  assert(localCapabilityIssue('search_aa')?.includes('alternateAdvancement') === true, 'AA tools must use exact capability mapping');
+  assert(localCapabilityIssue('get_player_customization_overview')?.includes('playerCustomization') === true, 'customization tools must use exact capability mapping');
+  if (savedGamePath === undefined) delete process.env.EQ_GAME_PATH; else process.env.EQ_GAME_PATH = savedGamePath;
+  if (savedProfile === undefined) delete process.env.EQ_GAME_PROFILE; else process.env.EQ_GAME_PROFILE = savedProfile;
+  if (savedProfileFile === undefined) delete process.env.EQ_GAME_PROFILE_FILE; else process.env.EQ_GAME_PROFILE_FILE = savedProfileFile;
+  resetLocalDataContextForTests();
 
   let unknownFieldRejected = false;
   try {
@@ -183,6 +356,21 @@ function run(): void {
     unknownFieldRejected = true;
   }
   assert(unknownFieldRejected, 'custom profiles should reject unknown fields');
+
+  let stringBooleanRejected = false;
+  try {
+    parseCustomProfile(JSON.stringify({
+      schemaVersion: 1,
+      id: 'string-boolean-profile',
+      family: 'custom',
+      displayName: 'String Boolean Profile',
+      extends: 'live',
+      rules: { externalEnrichment: 'false' },
+    }));
+  } catch {
+    stringBooleanRejected = true;
+  }
+  assert(stringBooleanRejected, 'string-valued booleans must be rejected instead of enabling Live enrichment');
 
   let duplicateClassOrderRejected = false;
   try {

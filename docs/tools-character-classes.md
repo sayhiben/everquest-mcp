@@ -12,14 +12,14 @@
 | `list_drakkin_heritages` | Drakkin dragon heritages |
 | `compare_base_stats` / `compare_skill_caps` | Cross-class progression comparisons |
 | `get_base_stat_overview` | All 16 classes' stats at a specific level |
-| `get_skill_overview` | Skill-class matrix at level 125 |
+| `get_skill_overview` | Skill-class matrix at the selected profile's level cap |
 | `get_race_stat_comparison` | All 16 races' starting stats compared |
 | `get_deity_overview` | All 17 deities with availability rankings |
 | `search_creature_types` | Search 980+ creature/NPC race types |
 | `get_creature_type_overview` | All 973 creature types overview |
 | `get_creature_type_faction_correlation` | Creature type-faction cross-reference |
 | `get_class_power_milestone_timeline` | Spell/stat/skill unlocks by level bracket |
-| `get_class_endgame_profile` | Class profile at level 125 |
+| `get_class_endgame_profile` | Class profile at the selected profile's level cap |
 | `get_class_spell_diversity_index` | SPA diversity per class |
 | `get_skill_cap_progression_analysis` | Skill cap growth curves |
 | `get_base_stat_growth_curve_analysis` | Base stat growth curves |

@@ -57,7 +57,7 @@ try {
     console.log(JSON.stringify(report, null, 2));
   } else {
     console.log(`Local data validation: ${gamePath}`);
-    console.log(`Sampled spell rows: ${inspection.sampledRows}`);
+    console.log(`Inspected spell rows: ${inspection.sampledRows}`);
     console.log(`Field counts: ${Object.entries(inspection.fieldCountDistribution).map(([count, rows]) => `${count} (${rows} rows)`).join(', ') || 'none'}`);
     console.log(`Candidate class windows: ${inspection.candidateClassWindows.map(window => `${window.start}-${window.end} (${(window.numericRatio * 100).toFixed(0)}%)`).join(', ') || 'none'}`);
     console.log(`Effect columns: ${Object.entries(inspection.effectColumns).map(([column, rows]) => `${column} (${rows} rows)`).join(', ') || 'none'}`);

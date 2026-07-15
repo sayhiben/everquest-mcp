@@ -1,4 +1,5 @@
 import { LIVE_SPA_NAMES } from './localdata-spa-names.js';
+import { LIVE_ANALYSIS_SPA_GROUPS } from './localdata-spa-groups.js';
 
 export const LOCAL_DATA_PROFILE_SCHEMA_VERSION = 1;
 
@@ -60,7 +61,9 @@ export interface LocalDataProfileSchema {
   targetTypes: Record<number, string>;
   resistTypes: Record<number, string>;
   spaOverrides: Record<number, SpaDefinition>;
+  analysisSpaGroups: Record<string, Record<string, number[]>>;
   skillNameOverrides: Record<number, string>;
+  mapDirectories: string[];
 }
 
 export interface LocalDataProfileRules {
@@ -92,6 +95,9 @@ export interface LocalDataProfileValidation {
   optionalFiles: Record<string, string[]>;
   minimumSpellFields: number;
   requiredDbStringTypes: number[];
+  minimumClassWindowCoverage: number;
+  minimumEffectCoverage: number;
+  minimumExpectedEffectColumnCoverage: number;
 }
 
 export interface LocalDataProfile {
@@ -384,11 +390,24 @@ tagSpas('effect:resurrection', [82]);
 tagSpas('effect:summonPet', [33]);
 tagSpas('effect:swarmPet', [71]);
 tagSpas('effect:petEnhancement', [105, 167, 180, 181, 182, 183, 196, 197, 205, 209, 225, 276, 277, 319]);
+tagSpas('effect:haste', [11]);
+tagSpas('effect:slow', [147]);
+tagSpas('effect:illusion', [58, 86, 121]);
+tagSpas('effect:resurrection', [81]);
+tagSpas('effect:lifetap', [347]);
+tagSpas('effect:range', [113]);
+tagSpas('analysis:ignoreTargetMatrix', [10, 254]);
+tagSpas('analysis:beneficialOffensive', [85, 87]);
+tagSpas('analysis:negativeEmergency', [92]);
+tagSpas('analysis:negativeDebuff', [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 46, 47, 48, 49, 50, 146]);
+tagSpas('analysis:defenseBeneficialPositive', [0]);
+tagSpas('analysis:defenseBeneficial', [1, 34, 46, 47, 48, 49, 50, 69]);
 
 const COMMON_CAPABILITIES: Record<string, boolean> = {
   spells: true,
   spellStrings: true,
   strings: true,
+  gameStrings: true,
   zones: true,
   maps: true,
   skillCaps: true,
@@ -404,6 +423,8 @@ const COMMON_CAPABILITIES: Record<string, boolean> = {
   overseer: true,
   mercenaries: true,
   drakkin: true,
+  playerCustomization: true,
+  spellRequirements: true,
   historicalExpansions: true,
   characterCreationRules: true,
 };
@@ -412,21 +433,23 @@ export const LIVE_CURRENT_PROFILE: LocalDataProfile = {
   schemaVersion: LOCAL_DATA_PROFILE_SCHEMA_VERSION,
   id: 'live-current',
   family: 'live',
-  displayName: 'EverQuest Live (current)',
-  description: 'Current upstream EverQuest client layout and Live game rules.',
+  displayName: 'EverQuest Live: Shattering of Ro (current)',
+  description: 'EverQuest Live client layout and game rules verified against Shattering of Ro in 2026-07.',
   schema: {
     spellFields: SPELL_FIELDS,
     classOrder: Object.keys(CLASSES).map(Number).sort((a, b) => a - b),
     unusableSpellLevels: [0, 254, 255],
-    effectLocator: { mode: 'last-pipe-field' },
+    effectLocator: { mode: 'last-pipe-field', expectedColumn: 165 },
     dbStringTypes: DB_STRING_TYPES,
     targetTypes: TARGET_TYPES,
     resistTypes: RESIST_TYPES,
     spaOverrides: SPA_VALUE_KINDS,
+    analysisSpaGroups: LIVE_ANALYSIS_SPA_GROUPS,
     skillNameOverrides: LIVE_SKILL_NAMES,
+    mapDirectories: ['maps/Brewall', 'maps', 'Maps/Brewall', 'Maps', 'Brewall Maps'],
   },
   rules: {
-    levelCap: 125,
+    levelCap: 130,
     historicalLevelCaps: [
       { cap: 50, era: 'Classic' }, { cap: 60, era: 'Kunark/Velious' },
       { cap: 65, era: 'Planes of Power' }, { cap: 70, era: 'Omens of War' },
@@ -435,7 +458,7 @@ export const LIVE_CURRENT_PROFILE: LocalDataProfile = {
       { cap: 95, era: 'Veil of Alaris' }, { cap: 100, era: 'Rain of Fear' },
       { cap: 105, era: 'The Broken Mirror' }, { cap: 110, era: 'Ring of Scale' },
       { cap: 115, era: 'Torment of Velious' }, { cap: 120, era: 'Terror of Luclin' },
-      { cap: 125, era: 'Laurion\'s Song+' },
+      { cap: 125, era: 'Laurion\'s Song' }, { cap: 130, era: 'Shattering of Ro' },
     ],
     classes: CLASSES,
     classShortNames: CLASS_SHORT_NAMES,
@@ -453,7 +476,7 @@ export const LIVE_CURRENT_PROFILE: LocalDataProfile = {
     statDescriptionStringIds: STAT_DESCRIPTION_STRING_IDS,
     raceFactionModifierIds: RACE_FACTION_MODIFIER_IDS,
     deityFactionModifierIds: DEITY_FACTION_MODIFIER_IDS,
-    externalEnrichment: true,
+      externalEnrichment: true,
     authoritativeMetadataSources: {
       levelCap: { strategy: 'profile', files: [] },
       activeClasses: { strategy: 'client-strings', files: ['dbstr_us.txt', 'spells_us.txt'] },
@@ -464,7 +487,8 @@ export const LIVE_CURRENT_PROFILE: LocalDataProfile = {
   validation: {
     requiredFiles: ['spells_us.txt'],
     optionalFiles: {
-      strings: ['dbstr_us.txt', 'eqstr_us.txt'],
+      strings: ['dbstr_us.txt'],
+      gameStrings: ['eqstr_us.txt'],
       spellStrings: ['spells_us_str.txt'],
       skillCaps: ['Resources/skillcaps.txt'],
       baseStats: ['Resources/basedata.txt'],
@@ -477,9 +501,14 @@ export const LIVE_CURRENT_PROFILE: LocalDataProfile = {
       help: ['Help'],
       overseer: ['Resources/OvrMiniClient.txt', 'Resources/OvrQstClient.txt'],
       drakkin: ['Resources/playercustomization.txt'],
+      playerCustomization: ['Resources/playercustomization.txt'],
+      spellRequirements: ['Resources/spellrequirementassociations.txt'],
     },
-    minimumSpellFields: 52,
+    minimumSpellFields: 166,
     requiredDbStringTypes: [5, 6, 11],
+    minimumClassWindowCoverage: 0.99,
+    minimumEffectCoverage: 0.9,
+    minimumExpectedEffectColumnCoverage: 0.99,
   },
 };
 
@@ -522,7 +551,7 @@ export const LEGENDS_2026_07_PROFILE: LocalDataProfile = {
     deityFactionModifierIds: {},
     externalEnrichment: false,
     authoritativeMetadataSources: {
-      levelCap: { strategy: 'profile', files: ['Resources/Achievements/AchievementComponentsClient.txt', 'spells_us.txt'] },
+      levelCap: { strategy: 'achievement-components', files: ['Resources/Achievements/AchievementComponentsClient.txt'] },
       activeClasses: { strategy: 'client-strings', files: ['dbstr_us.txt', 'spells_us.txt'] },
       activeRaces: { strategy: 'profile', files: ['Resources/Achievements/AchievementComponentsClient.txt'] },
     },
@@ -534,6 +563,10 @@ export const LEGENDS_2026_07_PROFILE: LocalDataProfile = {
       historicalExpansions: false,
       characterCreationRules: false,
     },
+  },
+  validation: {
+    ...LIVE_CURRENT_PROFILE.validation,
+    minimumSpellFields: 173,
   },
 };
 
@@ -548,9 +581,9 @@ export const PROFILE_ALIASES: Readonly<Record<string, string>> = {
 };
 
 const TOP_LEVEL_KEYS = ['schemaVersion', 'id', 'family', 'displayName', 'description', 'extends', 'schema', 'rules', 'validation'];
-const SCHEMA_KEYS = ['spellFields', 'classOrder', 'unusableSpellLevels', 'effectLocator', 'dbStringTypes', 'targetTypes', 'resistTypes', 'spaOverrides', 'skillNameOverrides'];
+const SCHEMA_KEYS = ['spellFields', 'classOrder', 'unusableSpellLevels', 'effectLocator', 'dbStringTypes', 'targetTypes', 'resistTypes', 'spaOverrides', 'analysisSpaGroups', 'skillNameOverrides', 'mapDirectories'];
 const RULE_KEYS = ['levelCap', 'historicalLevelCaps', 'classes', 'classShortNames', 'classTags', 'races', 'inactiveRaces', 'raceAliases', 'raceClasses', 'raceBaseStats', 'raceStartingCityIds', 'raceDeities', 'deityStringIds', 'raceDescriptionStringIds', 'classDescriptionStringIds', 'statDescriptionStringIds', 'raceFactionModifierIds', 'deityFactionModifierIds', 'externalEnrichment', 'authoritativeMetadataSources', 'capabilities'];
-const VALIDATION_KEYS = ['requiredFiles', 'optionalFiles', 'minimumSpellFields', 'requiredDbStringTypes'];
+const VALIDATION_KEYS = ['requiredFiles', 'optionalFiles', 'minimumSpellFields', 'requiredDbStringTypes', 'minimumClassWindowCoverage', 'minimumEffectCoverage', 'minimumExpectedEffectColumnCoverage'];
 const EFFECT_LOCATOR_KEYS = ['mode', 'expectedColumn'];
 const SPELL_FIELD_KEYS = Object.keys(SPELL_FIELDS);
 const SPA_DEFINITION_KEYS = ['name', 'valueKind', 'secondaryKind', 'showMaximum', 'semanticTags'];
@@ -580,82 +613,223 @@ function mergeProfileValue(base: unknown, override: unknown): unknown {
   return override;
 }
 
-export function validateResolvedProfile(profile: LocalDataProfile): void {
-  if (profile.schemaVersion !== LOCAL_DATA_PROFILE_SCHEMA_VERSION) {
-    throw new Error(`Unsupported profile schemaVersion ${profile.schemaVersion}`);
+function assertNonEmptyString(value: unknown, path: string): asserts value is string {
+  if (typeof value !== 'string' || value.trim().length === 0) throw new Error(`${path} must be a non-empty string`);
+}
+
+function assertBoolean(value: unknown, path: string): asserts value is boolean {
+  if (typeof value !== 'boolean') throw new Error(`${path} must be a boolean`);
+}
+
+function assertInteger(value: unknown, path: string, minimum = 0): asserts value is number {
+  if (!Number.isInteger(value) || (value as number) < minimum) throw new Error(`${path} must be an integer >= ${minimum}`);
+}
+
+function assertStringArray(value: unknown, path: string): asserts value is string[] {
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) throw new Error(`${path} must be an array of strings`);
+}
+
+function assertIntegerArray(value: unknown, path: string): asserts value is number[] {
+  if (!Array.isArray(value) || value.some(item => !Number.isInteger(item))) throw new Error(`${path} must be an array of integers`);
+}
+
+function assertUnique(values: readonly unknown[], path: string): void {
+  if (new Set(values).size !== values.length) throw new Error(`${path} must not contain duplicates`);
+}
+
+function assertNumericKeyedRecord(value: unknown, path: string): asserts value is Record<string, unknown> {
+  if (!isRecord(value) || Object.keys(value).some(key => !/^\d+$/.test(key))) throw new Error(`${path} must be an object with numeric keys`);
+}
+
+function assertStringRecord(value: unknown, path: string): asserts value is Record<string, string> {
+  if (!isRecord(value)) throw new Error(`${path} must be an object`);
+  for (const [key, item] of Object.entries(value)) {
+    if (!key || typeof item !== 'string' || item.trim().length === 0) throw new Error(`${path}.${key} must be a non-empty string`);
   }
-  if (!profile.id || !/^[a-z0-9][a-z0-9._-]*$/.test(profile.id)) {
+}
+
+function assertIntegerRecord(value: unknown, path: string): asserts value is Record<string, number> {
+  if (!isRecord(value)) throw new Error(`${path} must be an object`);
+  for (const [key, item] of Object.entries(value)) assertInteger(item, `${path}.${key}`);
+}
+
+function assertRatio(value: unknown, path: string): void {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) throw new Error(`${path} must be a number between 0 and 1`);
+}
+
+function assertSafeRelativePath(path: string): void {
+  if (!path || /^([a-z]:|[\\/])/i.test(path) || path.split(/[\\/]/).includes('..')) {
+    throw new Error(`Profile file path must be a safe relative path: ${path}`);
+  }
+}
+
+export function validateResolvedProfile(profile: LocalDataProfile): void {
+  if (!isRecord(profile)) throw new Error('Profile must be an object');
+  if (profile.schemaVersion !== LOCAL_DATA_PROFILE_SCHEMA_VERSION) throw new Error(`Unsupported profile schemaVersion ${profile.schemaVersion}`);
+  if (typeof profile.id !== 'string' || !/^[a-z0-9][a-z0-9._-]*$/.test(profile.id)) {
     throw new Error('Profile id must contain only lowercase letters, numbers, dot, underscore, or hyphen');
   }
-  if (!profile.family || !profile.displayName) throw new Error('Profile family and displayName are required');
-  if (!Number.isInteger(profile.rules.levelCap) || profile.rules.levelCap < 1) {
-    throw new Error('rules.levelCap must be a positive integer');
+  assertNonEmptyString(profile.family, 'profile.family');
+  assertNonEmptyString(profile.displayName, 'profile.displayName');
+  assertNonEmptyString(profile.description, 'profile.description');
+  if (!isRecord(profile.schema)) throw new Error('profile.schema must be an object');
+  if (!isRecord(profile.rules)) throw new Error('profile.rules must be an object');
+  if (!isRecord(profile.validation)) throw new Error('profile.validation must be an object');
+
+  assertInteger(profile.rules.levelCap, 'rules.levelCap', 1);
+  assertBoolean(profile.rules.externalEnrichment, 'rules.externalEnrichment');
+  if (profile.rules.historicalLevelCaps !== undefined) {
+    if (!Array.isArray(profile.rules.historicalLevelCaps)) throw new Error('rules.historicalLevelCaps must be an array');
+    const caps: number[] = [];
+    for (let index = 0; index < profile.rules.historicalLevelCaps.length; index++) {
+      const cap = profile.rules.historicalLevelCaps[index];
+      if (!isRecord(cap)) throw new Error(`rules.historicalLevelCaps.${index} must be an object`);
+      assertInteger(cap.cap, `rules.historicalLevelCaps.${index}.cap`, 1);
+      assertNonEmptyString(cap.era, `rules.historicalLevelCaps.${index}.era`);
+      caps.push(cap.cap);
+    }
+    assertUnique(caps, 'rules.historicalLevelCaps caps');
   }
+
+  if (!isRecord(profile.schema.spellFields)) throw new Error('schema.spellFields must be an object');
   const fields = profile.schema.spellFields;
-  for (const [name, index] of Object.entries(fields)) {
-    if (!Number.isInteger(index) || index < 0) throw new Error(`schema.spellFields.${name} must be a non-negative integer`);
-  }
+  for (const name of SPELL_FIELD_KEYS) assertInteger((fields as unknown as Record<string, unknown>)[name], `schema.spellFields.${name}`);
   const fieldIndexes = Object.values(fields);
-  if (new Set(fieldIndexes).size !== fieldIndexes.length) {
-    throw new Error('schema.spellFields contains duplicate column indexes');
+  assertUnique(fieldIndexes, 'schema.spellFields column indexes');
+  if (fields.CLASS_LEVEL_END < fields.CLASS_LEVEL_START) throw new Error('schema.spellFields.CLASS_LEVEL_END must not precede CLASS_LEVEL_START');
+
+  assertIntegerArray(profile.schema.classOrder, 'schema.classOrder');
+  assertUnique(profile.schema.classOrder, 'schema.classOrder');
+  assertIntegerArray(profile.schema.unusableSpellLevels, 'schema.unusableSpellLevels');
+  assertUnique(profile.schema.unusableSpellLevels, 'schema.unusableSpellLevels');
+  if (!isRecord(profile.schema.effectLocator) || profile.schema.effectLocator.mode !== 'last-pipe-field') {
+    throw new Error('Only the safe last-pipe-field effect locator is supported');
   }
-  if (fields.CLASS_LEVEL_END < fields.CLASS_LEVEL_START) {
-    throw new Error('schema.spellFields.CLASS_LEVEL_END must not precede CLASS_LEVEL_START');
+  if (profile.schema.effectLocator.expectedColumn !== undefined) assertInteger(profile.schema.effectLocator.expectedColumn, 'schema.effectLocator.expectedColumn');
+  assertIntegerRecord(profile.schema.dbStringTypes, 'schema.dbStringTypes');
+  assertNumericKeyedRecord(profile.schema.targetTypes, 'schema.targetTypes');
+  assertStringRecord(profile.schema.targetTypes as unknown as Record<string, string>, 'schema.targetTypes');
+  assertNumericKeyedRecord(profile.schema.resistTypes, 'schema.resistTypes');
+  assertStringRecord(profile.schema.resistTypes as unknown as Record<string, string>, 'schema.resistTypes');
+  assertNumericKeyedRecord(profile.schema.skillNameOverrides, 'schema.skillNameOverrides');
+  assertStringRecord(profile.schema.skillNameOverrides as unknown as Record<string, string>, 'schema.skillNameOverrides');
+  assertStringArray(profile.schema.mapDirectories, 'schema.mapDirectories');
+  assertUnique(profile.schema.mapDirectories, 'schema.mapDirectories');
+
+  assertNumericKeyedRecord(profile.schema.spaOverrides, 'schema.spaOverrides');
+  const valueKinds = new Set<EffectValueKind>(['flat', 'percent', 'perTick', 'spellReference', 'skillReference', 'itemReference', 'raw']);
+  const secondaryKinds = new Set(['chancePercent', 'rateModifier', 'skillReference']);
+  for (const [spa, definition] of Object.entries(profile.schema.spaOverrides)) {
+    if (!isRecord(definition)) throw new Error(`schema.spaOverrides.${spa} must be an object`);
+    if (typeof definition.name !== 'string') throw new Error(`schema.spaOverrides.${spa}.name must be a string`);
+    if (definition.valueKind !== undefined && !valueKinds.has(definition.valueKind as EffectValueKind)) throw new Error(`schema.spaOverrides.${spa}.valueKind is invalid`);
+    if (definition.secondaryKind !== undefined && !secondaryKinds.has(String(definition.secondaryKind))) throw new Error(`schema.spaOverrides.${spa}.secondaryKind is invalid`);
+    if (definition.showMaximum !== undefined) assertBoolean(definition.showMaximum, `schema.spaOverrides.${spa}.showMaximum`);
+    if (definition.semanticTags !== undefined) {
+      assertStringArray(definition.semanticTags, `schema.spaOverrides.${spa}.semanticTags`);
+      assertUnique(definition.semanticTags, `schema.spaOverrides.${spa}.semanticTags`);
+    }
   }
-  const width = fields.CLASS_LEVEL_END - fields.CLASS_LEVEL_START + 1;
+
+  if (!isRecord(profile.schema.analysisSpaGroups)) throw new Error('schema.analysisSpaGroups must be an object');
+  for (const [groupName, group] of Object.entries(profile.schema.analysisSpaGroups)) {
+    assertNonEmptyString(groupName, 'schema.analysisSpaGroups key');
+    if (!isRecord(group)) throw new Error(`schema.analysisSpaGroups.${groupName} must be an object`);
+    for (const [label, spas] of Object.entries(group)) {
+      assertNonEmptyString(label, `schema.analysisSpaGroups.${groupName} label`);
+      assertIntegerArray(spas, `schema.analysisSpaGroups.${groupName}.${label}`);
+      assertUnique(spas, `schema.analysisSpaGroups.${groupName}.${label}`);
+    }
+  }
+
+  assertNumericKeyedRecord(profile.rules.classes, 'rules.classes');
+  assertStringRecord(profile.rules.classes as unknown as Record<string, string>, 'rules.classes');
   const classIds = Object.keys(profile.rules.classes).map(Number).sort((a, b) => a - b);
+  const classNames = Object.values(profile.rules.classes).map(name => name.trim().toLowerCase());
+  assertUnique(classNames, 'rules.classes names');
+  const width = fields.CLASS_LEVEL_END - fields.CLASS_LEVEL_START + 1;
   if (width !== profile.schema.classOrder.length || classIds.length !== profile.schema.classOrder.length) {
     throw new Error(`Class level window width ${width}, classOrder length ${profile.schema.classOrder.length}, and configured class count ${classIds.length} must match`);
   }
-  if (new Set(profile.schema.classOrder).size !== profile.schema.classOrder.length ||
-      profile.schema.classOrder.some(classId => !classIds.includes(classId))) {
-    throw new Error('schema.classOrder must contain every configured class ID exactly once');
+  if (profile.schema.classOrder.some(classId => !classIds.includes(classId))) throw new Error('schema.classOrder must contain every configured class ID exactly once');
+
+  assertNumericKeyedRecord(profile.rules.classShortNames, 'rules.classShortNames');
+  assertStringRecord(profile.rules.classShortNames as unknown as Record<string, string>, 'rules.classShortNames');
+  if (classIds.some(classId => !profile.rules.classShortNames[classId])) throw new Error('rules.classShortNames must define every configured class');
+  assertNumericKeyedRecord(profile.rules.classTags, 'rules.classTags');
+  for (const [classId, tags] of Object.entries(profile.rules.classTags)) {
+    if (!classIds.includes(Number(classId))) throw new Error(`rules.classTags.${classId} references an unknown class`);
+    assertStringArray(tags, `rules.classTags.${classId}`);
+    assertUnique(tags, `rules.classTags.${classId}`);
   }
-  if (profile.validation.minimumSpellFields <= fields.CLASS_LEVEL_END) {
-    throw new Error('validation.minimumSpellFields must include the complete class level window');
+
+  for (const [path, record, valueKind] of [
+    ['rules.races', profile.rules.races, 'string'],
+    ['rules.inactiveRaces', profile.rules.inactiveRaces, 'string'],
+  ] as const) {
+    assertNumericKeyedRecord(record, path);
+    if (valueKind === 'string') assertStringRecord(record as unknown as Record<string, string>, path);
   }
-  if (profile.schema.effectLocator.expectedColumn !== undefined &&
-      (!Number.isInteger(profile.schema.effectLocator.expectedColumn) || profile.schema.effectLocator.expectedColumn < 0)) {
-    throw new Error('schema.effectLocator.expectedColumn must be a non-negative integer');
-  }
-  if (new Set(profile.schema.unusableSpellLevels).size !== profile.schema.unusableSpellLevels.length ||
-      profile.schema.unusableSpellLevels.some(value => !Number.isInteger(value))) {
-    throw new Error('schema.unusableSpellLevels must contain unique integers');
-  }
-  const classNames = Object.values(profile.rules.classes).map(name => name.trim().toLowerCase());
-  if (classNames.some(name => !name) || new Set(classNames).size !== classNames.length) {
-    throw new Error('rules.classes must contain unique, non-empty names');
-  }
-  for (const classId of Object.keys(profile.rules.classTags).map(Number)) {
-    if (!classIds.includes(classId) || !Array.isArray(profile.rules.classTags[classId]) || profile.rules.classTags[classId].some(tag => typeof tag !== 'string')) {
-      throw new Error(`rules.classTags.${classId} is invalid`);
+  assertIntegerRecord(profile.rules.raceAliases, 'rules.raceAliases');
+  for (const [path, record] of [
+    ['rules.raceClasses', profile.rules.raceClasses],
+    ['rules.raceBaseStats', profile.rules.raceBaseStats],
+    ['rules.raceStartingCityIds', profile.rules.raceStartingCityIds],
+  ] as const) {
+    assertNumericKeyedRecord(record, path);
+    for (const [key, values] of Object.entries(record)) {
+      assertIntegerArray(values, `${path}.${key}`);
+      if (path !== 'rules.raceBaseStats') assertUnique(values, `${path}.${key}`);
     }
   }
-  if (!isRecord(profile.rules.authoritativeMetadataSources)) {
-    throw new Error('rules.authoritativeMetadataSources must be an object');
+  assertNumericKeyedRecord(profile.rules.raceDeities, 'rules.raceDeities');
+  for (const [key, values] of Object.entries(profile.rules.raceDeities)) {
+    assertStringArray(values, `rules.raceDeities.${key}`);
+    assertUnique(values, `rules.raceDeities.${key}`);
   }
+  for (const [path, record] of [
+    ['rules.deityStringIds', profile.rules.deityStringIds],
+    ['rules.raceDescriptionStringIds', profile.rules.raceDescriptionStringIds],
+    ['rules.classDescriptionStringIds', profile.rules.classDescriptionStringIds],
+  ] as const) {
+    assertNumericKeyedRecord(record, path);
+    for (const [key, value] of Object.entries(record)) assertInteger(value, `${path}.${key}`);
+  }
+  assertIntegerRecord(profile.rules.statDescriptionStringIds, 'rules.statDescriptionStringIds');
+  assertIntegerRecord(profile.rules.raceFactionModifierIds, 'rules.raceFactionModifierIds');
+  assertIntegerRecord(profile.rules.deityFactionModifierIds, 'rules.deityFactionModifierIds');
+  if (!isRecord(profile.rules.capabilities)) throw new Error('rules.capabilities must be an object');
+  for (const [capability, enabled] of Object.entries(profile.rules.capabilities)) {
+    assertNonEmptyString(capability, 'rules.capabilities key');
+    assertBoolean(enabled, `rules.capabilities.${capability}`);
+  }
+
+  if (!isRecord(profile.rules.authoritativeMetadataSources)) throw new Error('rules.authoritativeMetadataSources must be an object');
   const metadataFiles: string[] = [];
   for (const [fact, source] of Object.entries(profile.rules.authoritativeMetadataSources)) {
-    if (!isRecord(source) || !['profile', 'client-strings', 'achievement-components'].includes(String(source.strategy)) || !Array.isArray(source.files) || source.files.some(file => typeof file !== 'string')) {
-      throw new Error(`rules.authoritativeMetadataSources.${fact} is invalid`);
-    }
-    metadataFiles.push(...source.files as string[]);
+    if (!isRecord(source) || !['profile', 'client-strings', 'achievement-components'].includes(String(source.strategy))) throw new Error(`rules.authoritativeMetadataSources.${fact}.strategy is invalid`);
+    assertStringArray(source.files, `rules.authoritativeMetadataSources.${fact}.files`);
+    metadataFiles.push(...source.files);
   }
-  for (const path of [...profile.validation.requiredFiles, ...Object.values(profile.validation.optionalFiles).flat(), ...metadataFiles]) {
-    if (!path || /^([a-z]:|[\\/])/i.test(path) || path.split(/[\\/]/).includes('..')) {
-      throw new Error(`Profile file path must be a safe relative path: ${path}`);
-    }
+
+  assertStringArray(profile.validation.requiredFiles, 'validation.requiredFiles');
+  assertUnique(profile.validation.requiredFiles, 'validation.requiredFiles');
+  if (!isRecord(profile.validation.optionalFiles)) throw new Error('validation.optionalFiles must be an object');
+  const optionalFiles: string[] = [];
+  for (const [capability, files] of Object.entries(profile.validation.optionalFiles)) {
+    assertStringArray(files, `validation.optionalFiles.${capability}`);
+    assertUnique(files, `validation.optionalFiles.${capability}`);
+    optionalFiles.push(...files);
   }
-  const valueKinds = new Set<EffectValueKind>(['flat', 'percent', 'perTick', 'spellReference', 'skillReference', 'itemReference', 'raw']);
-  for (const [spa, definition] of Object.entries(profile.schema.spaOverrides)) {
-    if (!/^\d+$/.test(spa) || !isRecord(definition) || (definition.valueKind && !valueKinds.has(definition.valueKind)) ||
-        (definition.semanticTags !== undefined && (!Array.isArray(definition.semanticTags) || definition.semanticTags.some(tag => typeof tag !== 'string')))) {
-      throw new Error(`schema.spaOverrides.${spa} is invalid`);
-    }
-  }
-  if (profile.schema.effectLocator.mode !== 'last-pipe-field') {
-    throw new Error('Only the safe last-pipe-field effect locator is supported');
-  }
+  assertInteger(profile.validation.minimumSpellFields, 'validation.minimumSpellFields', 1);
+  if (profile.validation.minimumSpellFields <= fields.CLASS_LEVEL_END) throw new Error('validation.minimumSpellFields must include the complete class level window');
+  assertIntegerArray(profile.validation.requiredDbStringTypes, 'validation.requiredDbStringTypes');
+  assertUnique(profile.validation.requiredDbStringTypes, 'validation.requiredDbStringTypes');
+  assertRatio(profile.validation.minimumClassWindowCoverage, 'validation.minimumClassWindowCoverage');
+  assertRatio(profile.validation.minimumEffectCoverage, 'validation.minimumEffectCoverage');
+  assertRatio(profile.validation.minimumExpectedEffectColumnCoverage, 'validation.minimumExpectedEffectColumnCoverage');
+
+  for (const path of [...profile.validation.requiredFiles, ...optionalFiles, ...metadataFiles, ...profile.schema.mapDirectories]) assertSafeRelativePath(path);
 }
 
 export function resolveBundledProfile(idOrAlias: string): LocalDataProfile | undefined {

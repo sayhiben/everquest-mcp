@@ -119,6 +119,18 @@ function spaIdsWithSemantic(tag: string): Set<number> {
   );
 }
 
+function analysisSpaCategories(groupName: string): Record<string, number[]> {
+  return CURRENT_PROFILE.schema.analysisSpaGroups[groupName] ?? {};
+}
+
+function analysisSpaLabels(groupName: string): Record<number, string> {
+  const labels: Record<number, string> = {};
+  for (const [label, spaIds] of Object.entries(analysisSpaCategories(groupName))) {
+    for (const spaId of spaIds) labels[spaId] = label;
+  }
+  return labels;
+}
+
 const SKILL_NAMES: Record<number, string> = {
   ...CURRENT_PROFILE.schema.skillNameOverrides,
 };
@@ -2263,10 +2275,9 @@ async function buildMapDirIndex(): Promise<void> {
   if (mapDirIndex !== null) return;
   mapDirIndex = new Map();
 
-  const mapsDirs = [
-    gamePath('maps', 'Brewall'),
-    gamePath('maps'),
-  ];
+  const mapsDirs = CURRENT_PROFILE.schema.mapDirectories.map(relativePath =>
+    gamePath(...relativePath.split(/[\\/]/).filter(Boolean))
+  );
 
   for (const mapsDir of mapsDirs) {
     if (!existsSync(mapsDir)) continue;
@@ -6312,16 +6323,14 @@ export async function getSharedSpells(class1: string, class2: string, level?: nu
   if (!classId2) return `Unknown class: "${class2}". Valid classes: ${Object.values(CLASS_IDS).join(', ')}`;
   if (classId1 === classId2) return `Please specify two different classes to compare.`;
 
-  const idx1 = classId1 - 1;
-  const idx2 = classId2 - 1;
   const name1 = CLASS_IDS[classId1];
   const name2 = CLASS_IDS[classId2];
 
   const shared: { id: number; name: string; level1: number; level2: number; category?: string }[] = [];
 
   for (const [id, spell] of spells) {
-    const lv1 = getSpellClassLevel(spell.fields, CLASS_ID_LIST[idx1]);
-    const lv2 = getSpellClassLevel(spell.fields, CLASS_ID_LIST[idx2]);
+    const lv1 = getSpellClassLevel(spell.fields, classId1);
+    const lv2 = getSpellClassLevel(spell.fields, classId2);
     if (isNaN(lv1) || lv1 === 255 || lv1 <= 0) continue;
     if (isNaN(lv2) || lv2 === 255 || lv2 <= 0) continue;
 
@@ -6483,7 +6492,6 @@ export async function searchSpellsByBeneficial(className: string, beneficial: bo
   const classId = CLASS_NAME_TO_ID[className.toLowerCase()];
   if (!classId) return `Unknown class: "${className}". Valid classes: ${Object.values(CLASS_IDS).join(', ')}`;
 
-  const classIndex = classId - 1;
   const typeLabel = beneficial ? 'Beneficial (Buff)' : 'Detrimental (Debuff)';
   const matching: { id: number; name: string; level: number; category?: string; target: string }[] = [];
 
@@ -6562,7 +6570,6 @@ export async function getExclusiveSpells(className: string, level?: number): Pro
   const classId = CLASS_NAME_TO_ID[className.toLowerCase()];
   if (!classId) return `Unknown class: "${className}". Valid classes: ${Object.values(CLASS_IDS).join(', ')}`;
 
-  const classIndex = classId - 1;
   const exclusive: { id: number; name: string; level: number; category?: string }[] = [];
 
   for (const [id, spell] of spells) {
@@ -6573,7 +6580,7 @@ export async function getExclusiveSpells(className: string, level?: number): Pro
     // Check if no other class can use this spell
     let otherClassHas = false;
     for (let i = 0; i < CLASS_ID_LIST.length; i++) {
-      if (i === classIndex) continue;
+      if (CLASS_ID_LIST[i] === classId) continue;
       const lv = getSpellClassLevel(spell.fields, CLASS_ID_LIST[i]);
       if (!isNaN(lv) && lv !== 255 && lv > 0) {
         otherClassHas = true;
@@ -6650,8 +6657,6 @@ export async function compareClasses(class1: string, class2: string): Promise<st
 
   const name1 = CLASS_IDS[classId1];
   const name2 = CLASS_IDS[classId2];
-  const idx1 = classId1 - 1;
-  const idx2 = classId2 - 1;
 
   // Races
   const races1 = new Set<string>();
@@ -6674,8 +6679,8 @@ export async function compareClasses(class1: string, class2: string): Promise<st
   const catsShared = new Map<string, number>();
 
   for (const [, spell] of spells) {
-    const lv1 = getSpellClassLevel(spell.fields, CLASS_ID_LIST[idx1]);
-    const lv2 = getSpellClassLevel(spell.fields, CLASS_ID_LIST[idx2]);
+    const lv1 = getSpellClassLevel(spell.fields, classId1);
+    const lv2 = getSpellClassLevel(spell.fields, classId2);
     const has1 = !isNaN(lv1) && lv1 !== 255 && lv1 > 0;
     const has2 = !isNaN(lv2) && lv2 !== 255 && lv2 > 0;
 
@@ -20499,9 +20504,9 @@ export async function getClassIdentityProfile(className: string): Promise<string
 
   // Base stats at the selected profile cap
   if (baseStats && baseStats.length > 0) {
-    const stats125 = baseStats.filter(s => s.classId === classId && s.level === MAX_GAME_LEVEL);
-    if (stats125.length > 0) {
-      const s = stats125[0];
+    const statsAtCap = baseStats.filter(s => s.classId === classId && s.level === MAX_GAME_LEVEL);
+    if (statsAtCap.length > 0) {
+      const s = statsAtCap[0];
       lines.push('', `## Base Stats (Level ${MAX_GAME_LEVEL})`, '');
       lines.push(`- **HP:** ${s.hp.toLocaleString()}`);
       lines.push(`- **Mana:** ${s.mana.toLocaleString()}`);
@@ -20815,25 +20820,7 @@ export async function getClassDefensiveProfile(className: string): Promise<strin
   const fullName = CLASS_IDS[classId];
   const lines = [`# Class Defensive Profile: ${fullName} (${CLASS_SHORT[classId]})`, '', '*Defensive capabilities analysis — runes, heals, AC, resists, damage shields, and defensive cooldowns.*', ''];
 
-  // Defensive SPA categories
-  const defensiveCategories: Record<string, number[]> = {
-    'Rune/Absorb': [55, 54, 63, 97],       // Damage absorb, Stoneskin, Magic absorb, Spell shield
-    'Heal': [0],                             // HP (positive base = heal)
-    'HP Regen': [34, 69],                    // HP Regen, Max HP
-    'AC Buff': [1],                          // AC
-    'Fire Resist': [46],
-    'Cold Resist': [47],
-    'Poison Resist': [48],
-    'Disease Resist': [49],
-    'Magic Resist': [50],
-    'Damage Shield': [87, 89],               // Damage Shield, Reverse DS
-    'Cure': [36, 77],                        // Dispel Magic, Dispel Detrimental
-    'Fade/Aggro': [92, 68],                  // Adjust aggro, Feign Death
-    'Root/Snare': [99, 3],                   // Root (self defensive use), Snare
-    'Stun': [21],
-    'Mez': [31, 74],
-    'Fear': [23],
-  };
+  const defensiveCategories = analysisSpaCategories('getClassDefensiveProfile');
 
   // Scan all class spells for defensive effects
   interface DefSpell {
@@ -20878,12 +20865,8 @@ export async function getClassDefensiveProfile(className: string): Promise<strin
 
       for (const [defName, spaIds] of Object.entries(defensiveCategories)) {
         if (spaIds.includes(spaId)) {
-          // For heals, only count beneficial spells with positive HP effect
-          if (defName === 'Heal' && (!beneficial || base1 <= 0)) continue;
-          // For HP regen, only count beneficial
-          if (defName === 'HP Regen' && !beneficial) continue;
-          // For AC/resist buffs, only count beneficial
-          if (['AC Buff', 'Fire Resist', 'Cold Resist', 'Poison Resist', 'Disease Resist', 'Magic Resist'].includes(defName) && !beneficial) continue;
+          if (spaHasSemantic(spaId, 'analysis:defenseBeneficialPositive') && (!beneficial || base1 <= 0)) continue;
+          if (spaHasSemantic(spaId, 'analysis:defenseBeneficial') && !beneficial) continue;
 
           if (!foundDef.includes(defName)) {
             foundDef.push(defName);
@@ -20953,9 +20936,9 @@ export async function getClassDefensiveProfile(className: string): Promise<strin
 
   // AC and base stats at the selected profile cap
   if (baseStats && baseStats.length > 0) {
-    const stats125 = baseStats.filter(s => s.classId === classId && s.level === MAX_GAME_LEVEL);
-    if (stats125.length > 0) {
-      const s = stats125[0];
+    const statsAtCap = baseStats.filter(s => s.classId === classId && s.level === MAX_GAME_LEVEL);
+    if (statsAtCap.length > 0) {
+      const s = statsAtCap[0];
       lines.push('', `## Base Defensive Stats (Level ${MAX_GAME_LEVEL})`, '');
       lines.push(`- **HP:** ${s.hp.toLocaleString()}`);
       lines.push(`- **HP Regen:** ${s.hpRegen}`);
@@ -20965,9 +20948,9 @@ export async function getClassDefensiveProfile(className: string): Promise<strin
   }
 
   if (acMitigation && acMitigation.length > 0) {
-    const ac125 = acMitigation.filter(a => a.classId === classId && a.level === MAX_GAME_LEVEL);
-    if (ac125.length > 0) {
-      const ac = ac125[0];
+    const acAtCap = acMitigation.filter(a => a.classId === classId && a.level === MAX_GAME_LEVEL);
+    if (acAtCap.length > 0) {
+      const ac = acAtCap[0];
       lines.push(`- **AC Soft Cap:** ${ac.acCap}`);
       lines.push(`- **AC Multiplier:** ${ac.softCapMultiplier}`);
     }
@@ -21467,26 +21450,7 @@ export async function getClassOffensiveProfile(className: string): Promise<strin
   const fullName = CLASS_IDS[classId];
   const lines = [`# Class Offensive Profile: ${fullName} (${CLASS_SHORT[classId]})`, '', '*Offensive capabilities — nukes, DoTs, debuffs, AE damage, procs with rating summary.*', ''];
 
-  // Offensive SPA categories
-  const offensiveCategories: Record<string, { spas: number[]; detrimental: boolean; negativeBase?: boolean }> = {
-    'Direct Damage': { spas: [0], detrimental: true, negativeBase: true },
-    'DoT': { spas: [0], detrimental: true, negativeBase: true },
-    'Slow': { spas: [11], detrimental: true },
-    'Debuff AC': { spas: [1], detrimental: true },
-    'Debuff ATK': { spas: [2], detrimental: true },
-    'Debuff STR': { spas: [4], detrimental: true },
-    'Snare': { spas: [3], detrimental: true },
-    'Root': { spas: [99], detrimental: true },
-    'Stun': { spas: [21], detrimental: true },
-    'Mez': { spas: [31, 74], detrimental: true },
-    'Charm': { spas: [22], detrimental: true },
-    'Fear': { spas: [23], detrimental: true },
-    'Blind': { spas: [20], detrimental: true },
-    'Silence': { spas: [96], detrimental: true },
-    'Mana Drain': { spas: [15], detrimental: true },
-    'Damage Shield': { spas: [87], detrimental: false },
-    'Proc': { spas: [85], detrimental: false },
-  };
+  const offensiveSpaCategories = analysisSpaCategories('getClassOffensiveProfile');
 
   interface OffSpell {
     id: number;
@@ -21537,15 +21501,15 @@ export async function getClassOffensiveProfile(className: string): Promise<strin
       const spaId = parseInt(parts[1]);
       const base1 = parseInt(parts[2]) || 0;
 
-      for (const [offName, config] of Object.entries(offensiveCategories)) {
-        if (!config.spas.includes(spaId)) continue;
+      for (const [offName, spaIds] of Object.entries(offensiveSpaCategories)) {
+        if (!spaIds.includes(spaId)) continue;
 
         // Check detrimental requirement
-        if (config.detrimental && beneficial) continue;
-        if (!config.detrimental && !beneficial) continue;
+        const requiresBeneficial = spaHasSemantic(spaId, 'analysis:beneficialOffensive');
+        if (requiresBeneficial !== beneficial) continue;
 
-        // For HP effect (SPA 0), distinguish DD vs DoT
-        if (spaId === 0 && base1 < 0 && !beneficial) {
+        // For hit-point effects, distinguish direct damage from damage over time.
+        if (spaHasSemantic(spaId, 'effect:hitPoints') && base1 < 0 && !beneficial) {
           if (offName === 'Direct Damage' && isInstant) {
             if (!foundOff.includes('Direct Damage')) {
               foundOff.push('Direct Damage');
@@ -21557,7 +21521,7 @@ export async function getClassOffensiveProfile(className: string): Promise<strin
               maxBase = Math.max(maxBase, Math.abs(base1));
             }
           }
-        } else if (spaId !== 0) {
+        } else if (!spaHasSemantic(spaId, 'effect:hitPoints')) {
           if (!foundOff.includes(offName)) {
             foundOff.push(offName);
             maxBase = Math.max(maxBase, Math.abs(base1));
@@ -21583,7 +21547,7 @@ export async function getClassOffensiveProfile(className: string): Promise<strin
   lines.push('| Category | Spells | AE Spells | Level Range | Max Effect |');
   lines.push('|----------|------:|--------:|:------------|----------:|');
 
-  const typeOrder = Object.keys(offensiveCategories);
+  const typeOrder = Object.keys(offensiveSpaCategories);
   for (const offType of typeOrder) {
     const matching = offSpells.filter(s => s.offTypes.includes(offType));
     if (matching.length === 0) continue;
@@ -21704,7 +21668,7 @@ export async function getSpellTargetEffectMatrix(): Promise<string> {
       const parts = slot.split('|');
       if (parts.length < 3) continue;
       const spaId = parseInt(parts[1]);
-      if (spaId === 254 || spaId === 10 || seenSPA.has(spaId)) continue; // skip blank/limit/dupes
+      if (spaHasSemantic(spaId, 'analysis:ignoreTargetMatrix') || seenSPA.has(spaId)) continue;
       seenSPA.add(spaId);
 
       if (!targetEffectMatrix.has(targetName)) targetEffectMatrix.set(targetName, new Map());
@@ -24318,7 +24282,8 @@ export async function getCombatAbilityClassAnalysis(): Promise<string> {
         for (let c = 0; c < CLASS_ID_LIST.length; c++) {
           const lv = getSpellClassLevel(spell.fields, CLASS_ID_LIST[c]) || 255;
           if (lv > 0 && lv < 255) {
-            classAbilityCounts.set(c + 1, (classAbilityCounts.get(c + 1) || 0) + 1);
+            const classId = CLASS_ID_LIST[c];
+            classAbilityCounts.set(classId, (classAbilityCounts.get(classId) || 0) + 1);
           }
         }
       }
@@ -26331,14 +26296,7 @@ export async function getClassEmergencyAbilityAnalysis(className: string): Promi
   const classIndex = classId - 1;
   const classFullName = CLASS_IDS[classId];
 
-  const EMERGENCY_CATEGORIES: Record<string, { spas: number[]; filter?: string }> = {
-    'Feign Death': { spas: [68] },
-    'Gate/Teleport': { spas: [26, 43, 82, 100] },
-    'Invisibility': { spas: [12] },
-    'Absorb/Rune': { spas: [54, 55, 170, 179] },
-    'Cure/Dispel': { spas: [36, 77, 145] },
-    'Fade/Aggro Drop': { spas: [92], filter: 'negative' },
-  };
+  const EMERGENCY_CATEGORIES = analysisSpaCategories('getClassEmergencyAbilityAnalysis');
 
   const emergencySpells: { name: string; level: number; categories: string[]; mana: number; castTime: number; recast: number }[] = [];
 
@@ -26361,12 +26319,11 @@ export async function getClassEmergencyAbilityAnalysis(className: string): Promi
         if (parts.length >= 3) {
           const spaId = parseInt(parts[1]);
           const base = parseInt(parts[2]) || 0;
-          for (const [cat, cfg] of Object.entries(EMERGENCY_CATEGORIES)) {
-            if (cfg.filter === 'negative') {
-              if (cfg.spas.includes(spaId) && base < 0) foundCategories.add(cat);
-            } else {
-              if (cfg.spas.includes(spaId)) foundCategories.add(cat);
-            }
+          for (const [cat, spaIds] of Object.entries(EMERGENCY_CATEGORIES)) {
+            if (!spaIds.includes(spaId)) continue;
+            if (spaHasSemantic(spaId, 'analysis:negativeEmergency')) {
+              if (base < 0) foundCategories.add(cat);
+            } else foundCategories.add(cat);
           }
         }
       }
@@ -26451,27 +26408,7 @@ export async function getClassUtilitySpellComparison(): Promise<string> {
   await loadSpellDescriptions();
   if (!spells || spells.size === 0) return 'Spell data not available.';
 
-  const UTILITY_SPAS: Record<string, number[]> = {
-    'Resurrect': [80],
-    'Gate/Teleport': [26, 43, 82, 100],
-    'Summon Player': [81],
-    'Summon Corpse': [91],
-    'Bind Affinity': [25],
-    'Invisibility': [12],
-    'Levitate': [57],
-    'Water Breathing': [14],
-    'See Invisible': [13],
-    'Dispel Magic': [36],
-    'Cure': [77, 145],
-    'Illusion': [86],
-    'Feign Death': [68],
-    'Pacify/Calm': [18, 76],
-    'Identify': [30],
-    'Mana Regen': [35],
-    'HP Regen': [34],
-    'Damage Shield': [87],
-    'Haste': [11],
-  };
+  const UTILITY_SPAS = analysisSpaCategories('getClassUtilitySpellComparison');
 
   const classIds = Object.keys(CLASS_IDS).map(Number).sort((a, b) => a - b);
   const classUtility: Record<number, Record<string, number>> = {};
@@ -26612,7 +26549,7 @@ export async function getClassDoTProfile(className: string): Promise<string> {
         if (parts.length >= 3) {
           const spaId = parseInt(parts[1]);
           const base = parseInt(parts[2]) || 0;
-          if (spaId === 0 && base < 0) {
+          if (spaHasSemantic(spaId, 'effect:hitPoints') && base < 0) {
             hasDamage = true;
             totalDmgPerTick += Math.abs(base);
           }
@@ -26761,7 +26698,7 @@ export async function getClassDirectDamageProfile(className: string): Promise<st
         if (parts.length >= 3) {
           const spaId = parseInt(parts[1]);
           const base = parseInt(parts[2]) || 0;
-          if (spaId === 0 && base < 0) totalDamage += Math.abs(base);
+          if (spaHasSemantic(spaId, 'effect:hitPoints') && base < 0) totalDamage += Math.abs(base);
         }
       }
     }
@@ -26898,10 +26835,7 @@ export async function getSpellProcEffectAnalysis(className: string): Promise<str
   const classIndex = classId - 1;
   const classFullName = CLASS_IDS[classId];
 
-  // Proc SPAs: 85=Spell Proc, 119=Melee Proc, 120=Range Proc, 139=Proc Rate Modifier
-  const PROC_SPAS: Record<number, string> = {
-    85: 'Spell Proc', 119: 'Melee Proc', 120: 'Range Proc', 139: 'Proc Rate Modifier',
-  };
+  const PROC_SPAS = analysisSpaLabels('getSpellProcEffectAnalysis');
 
   const procSpells: { name: string; level: number; procTypes: string[]; procSpellIds: number[]; beneficial: boolean; mana: number; duration: number; targetType: string }[] = [];
 
@@ -26927,7 +26861,9 @@ export async function getSpellProcEffectAnalysis(className: string): Promise<str
           const base = parseInt(parts[2]) || 0;
           if (PROC_SPAS[spaId]) {
             foundProcs.push(PROC_SPAS[spaId]);
-            if (spaId !== 139 && base > 0) procIds.push(base); // proc spell ID
+            if (CURRENT_PROFILE.schema.spaOverrides[spaId]?.valueKind === 'spellReference' && base > 0) {
+              procIds.push(base);
+            }
           }
         }
       }
@@ -27056,21 +26992,7 @@ export async function getClassDebuffProfile(className: string): Promise<string> 
   const classIndex = classId - 1;
   const classFullName = CLASS_IDS[classId];
 
-  // Debuff SPA categories (non-damage debuffs)
-  const DEBUFF_SPAS: Record<string, number[]> = {
-    'Slow (Attack Speed)': [147],
-    'Haste Reduction': [11], // negative haste
-    'AC Debuff': [1],
-    'ATK Debuff': [2],
-    'Stat Debuff (STR/DEX/AGI/STA/INT/WIS/CHA)': [4, 5, 6, 7, 8, 9, 10],
-    'Resist Debuff (Fire/Cold/Magic/Poison/Disease/Corruption)': [46, 47, 48, 49, 50, 146],
-    'Snare': [31],
-    'Blind': [20],
-    'Silence': [162],
-    'Aggro Increase': [114],
-    'Spell Casting Speed Debuff': [127],
-    'Fragile (Increase Dmg Taken)': [160, 117],
-  };
+  const DEBUFF_SPAS = analysisSpaCategories('getClassDebuffProfile');
 
   const debuffs: { name: string; level: number; categories: string[]; resistType: string; targetType: string; duration: number; mana: number }[] = [];
 
@@ -27095,19 +27017,10 @@ export async function getClassDebuffProfile(className: string): Promise<string> 
           const spaId = parseInt(parts[1]);
           const base = parseInt(parts[2]) || 0;
           for (const [cat, spas] of Object.entries(DEBUFF_SPAS)) {
-            if (cat === 'Haste Reduction') {
-              if (spaId === 11 && base < 0) foundCategories.add(cat);
-            } else if (cat.startsWith('AC Debuff')) {
-              if (spaId === 1 && base < 0) foundCategories.add(cat);
-            } else if (cat.startsWith('ATK Debuff')) {
-              if (spaId === 2 && base < 0) foundCategories.add(cat);
-            } else if (cat.startsWith('Stat Debuff')) {
-              if (spas.includes(spaId) && base < 0) foundCategories.add(cat);
-            } else if (cat.startsWith('Resist Debuff')) {
-              if (spas.includes(spaId) && base < 0) foundCategories.add(cat);
-            } else {
-              if (spas.includes(spaId)) foundCategories.add(cat);
-            }
+            if (!spas.includes(spaId)) continue;
+            if (spaHasSemantic(spaId, 'analysis:negativeDebuff')) {
+              if (base < 0) foundCategories.add(cat);
+            } else foundCategories.add(cat);
           }
         }
       }
@@ -27331,9 +27244,9 @@ export async function getSpellSlowHasteComparison(): Promise<string> {
       if (parts.length >= 3) {
         const spaId = parseInt(parts[1]);
         const base = parseInt(parts[2]) || 0;
-        if (spaId === 11 && base > 0) hasteValue = Math.max(hasteValue, base); // positive haste
-        if (spaId === 147 && base !== 0) slowValue = Math.max(slowValue, Math.abs(base)); // slow
-        if (spaId === 11 && base < 0) slowValue = Math.max(slowValue, Math.abs(base)); // negative haste = slow
+        if (spaHasSemantic(spaId, 'effect:haste') && base > 0) hasteValue = Math.max(hasteValue, base);
+        if (spaHasSemantic(spaId, 'effect:slow') && base !== 0) slowValue = Math.max(slowValue, Math.abs(base));
+        if (spaHasSemantic(spaId, 'effect:haste') && base < 0) slowValue = Math.max(slowValue, Math.abs(base));
       }
     }
 
@@ -27453,10 +27366,7 @@ export async function getClassTauntAggroProfile(className: string): Promise<stri
   const classFullName = CLASS_IDS[classId];
 
   // Aggro-related SPAs
-  const AGGRO_SPAS: Record<number, string> = {
-    92: 'Adjust Aggro', 114: 'Aggro Lock', 125: 'AE Taunt',
-    138: 'Taunt', 158: 'Hate',
-  };
+  const AGGRO_SPAS = analysisSpaLabels('getClassTauntAggroProfile');
 
   const aggroSpells: { name: string; level: number; effects: { spa: string; value: number }[]; castTime: number; recast: number; mana: number; targetType: string; beneficial: boolean }[] = [];
 
@@ -27626,7 +27536,7 @@ export async function getSpellIllusionAnalysis(className: string): Promise<strin
         if (parts.length >= 3) {
           const spaId = parseInt(parts[1]);
           const base = parseInt(parts[2]) || 0;
-          if (spaId === 86 || spaId === 121) {
+          if (spaHasSemantic(spaId, 'effect:illusion')) {
             hasIllusion = true;
             if (base > 0) illusionId = base;
           }
@@ -27859,13 +27769,7 @@ export async function getSpellSummonAnalysis(className: string): Promise<string>
   const classIndex = classId - 1;
   const classFullName = CLASS_IDS[classId];
 
-  const SUMMON_SPAS: Record<string, number[]> = {
-    'Summon Pet': [33, 45, 72],
-    'Summon Item': [32],
-    'Summon Player': [81],
-    'Summon Corpse': [91],
-    'Summon Familiar': [109],
-  };
+  const SUMMON_SPAS = analysisSpaCategories('getSpellSummonAnalysis');
 
   const summonSpells: { name: string; level: number; categories: string[]; mana: number; castTime: number; targetType: string }[] = [];
 
@@ -27973,11 +27877,7 @@ export async function getClassRegenProfile(className: string): Promise<string> {
   const classIndex = classId - 1;
   const classFullName = CLASS_IDS[classId];
 
-  const REGEN_SPAS: Record<string, number[]> = {
-    'HP Regen': [34, 144],
-    'Mana Regen': [35],
-    'Endurance Regen': [108, 137],
-  };
+  const REGEN_SPAS = analysisSpaCategories('getClassRegenProfile');
 
   const regenSpells: { name: string; level: number; types: string[]; values: Record<string, number>; duration: number; mana: number; targetType: string; beneficial: boolean }[] = [];
 
@@ -28100,9 +28000,7 @@ export async function getSpellDamageShieldProfile(className: string): Promise<st
   const classFullName = CLASS_IDS[classId];
 
   // DS SPAs: 87=Damage Shield, 89=Reverse DS, 111=Reverse Damage Shield
-  const DS_SPAS: Record<number, string> = {
-    87: 'Damage Shield', 89: 'Reverse DS', 111: 'Reverse Damage Shield',
-  };
+  const DS_SPAS = analysisSpaLabels('getSpellDamageShieldProfile');
 
   const dsSpells: { name: string; level: number; dsType: string; value: number; duration: number; mana: number; targetType: string }[] = [];
 
@@ -28233,7 +28131,7 @@ export async function getClassResurrectionComparison(): Promise<string> {
     let hasRez = false;
     for (const slot of effectField.split('$')) {
       const parts = slot.split('|');
-      if (parts.length >= 3 && parseInt(parts[1]) === 81) {
+      if (parts.length >= 3 && spaHasSemantic(parseInt(parts[1]), 'effect:resurrection')) {
         hasRez = true;
         break;
       }
@@ -28332,10 +28230,7 @@ export async function getSpellRuneAbsorbProfile(className: string): Promise<stri
   const classFullName = CLASS_IDS[classId];
 
   // Rune/Absorb SPAs: 54=Stoneskin, 55=Damage Absorb, 170=Absorb Rune, 179=Absorb Damage, 63=Absorb Magic Damage
-  const RUNE_SPAS: Record<number, string> = {
-    54: 'Stoneskin', 55: 'Damage Absorb', 63: 'Absorb Magic Damage',
-    170: 'Absorb Rune', 179: 'Absorb Damage',
-  };
+  const RUNE_SPAS = analysisSpaLabels('getSpellRuneAbsorbProfile');
 
   const runeSpells: { name: string; level: number; runeType: string; value: number; duration: number; mana: number; targetType: string }[] = [];
 
@@ -28532,16 +28427,7 @@ export async function getClassSpellEffectDiversity(className: string): Promise<s
   }
 
   // Effect categories
-  const categories: Record<string, number[]> = {
-    'Damage/HP': [0, 79, 98, 101, 104],
-    'Stats (STR-CHA)': [4, 5, 6, 7, 8, 9, 10],
-    'Resists': [46, 47, 48, 49, 50, 146],
-    'Regen': [34, 35, 108, 137, 144],
-    'Crowd Control': [21, 22, 23, 31, 58, 74, 76, 94, 99],
-    'Defense': [1, 54, 55, 170, 179, 130, 132, 133, 134],
-    'Offense': [2, 11, 85, 119, 120, 130, 136, 184, 202],
-    'Utility': [12, 25, 26, 43, 57, 68, 80, 81, 82, 86, 91],
-  };
+  const categories = analysisSpaCategories('getClassSpellEffectDiversity');
   lines.push('', '## Effect Category Coverage', '');
   for (const [cat, spas] of Object.entries(categories)) {
     const found = spas.filter(spa => spaUsage[spa]);
@@ -28715,7 +28601,7 @@ export async function getClassHealBreakdown(className: string): Promise<string> 
         if (parts.length >= 3) {
           const spaId = parseInt(parts[1]);
           const base = parseInt(parts[2]) || 0;
-          if (spaId === 0 && base > 0) healValue = Math.max(healValue, base); // SPA 0 = HP (positive = heal)
+          if (spaHasSemantic(spaId, 'effect:hitPoints') && base > 0) healValue = Math.max(healValue, base);
         }
       }
     }
@@ -28980,14 +28866,7 @@ export async function getClassPetSpellProfile(className: string): Promise<string
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const PET_CATEGORIES: Record<string, number[]> = {
-    'Summon Pet': [33, 45, 72],
-    'Charm': [22],
-    'Pet Buff': [167, 180, 181, 182, 183, 196, 197, 225, 276, 277, 319, 322, 386, 460],
-    'Pet Heal': [205],
-    'Pet Shield': [105],
-    'Familiar': [109],
-  };
+  const PET_CATEGORIES = analysisSpaCategories('getClassPetSpellProfile');
 
   const allPetSpas = new Set<number>();
   for (const spas of Object.values(PET_CATEGORIES)) spas.forEach(s => allPetSpas.add(s));
@@ -29148,12 +29027,7 @@ export async function getClassCureSpellProfile(className: string): Promise<strin
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const CURE_SPAS: Record<number, string> = {
-    36: 'Dispel Magic',
-    77: 'Dispel Detrimental',
-    145: 'Cure Corruption',
-    116: 'Curse',
-  };
+  const CURE_SPAS = analysisSpaLabels('getClassCureSpellProfile');
 
   interface CureSpell {
     name: string;
@@ -29306,14 +29180,7 @@ export async function getClassTransportProfile(className: string): Promise<strin
   const classIndex = classId - 1;
 
   // SPA-based travel types (excludes teleport — detected via TELEPORT_ZONE field instead)
-  const TRAVEL_SPAS: Record<number, string> = {
-    3: 'Movement Speed',
-    12: 'Invisibility',
-    14: 'Water Breathing',
-    25: 'Bind Affinity',
-    26: 'Gate',
-    57: 'Levitate',
-  };
+  const TRAVEL_SPAS = analysisSpaLabels('getClassTransportProfile');
 
   interface TravelSpell {
     name: string;
@@ -29489,15 +29356,7 @@ export async function getClassResistDebuffProfile(className: string): Promise<st
   const classIndex = classId - 1;
 
   // Resist-lowering SPAs (negative base = debuff)
-  const RESIST_SPAS: Record<number, string> = {
-    46: 'Fire Resist',
-    47: 'Cold Resist',
-    48: 'Poison Resist',
-    49: 'Disease Resist',
-    50: 'Magic Resist',
-    146: 'Corruption Resist',
-    349: 'Resist All',
-  };
+  const RESIST_SPAS = analysisSpaLabels('getClassResistDebuffProfile');
 
   interface ResistDebuff {
     name: string;
@@ -29638,20 +29497,7 @@ export async function getClassManaRecoveryProfile(className: string): Promise<st
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const MANA_SPAS: Record<number, string> = {
-    15: 'Mana',
-    35: 'Mana Regen',
-    88: 'Transfer Mana',
-    115: 'Mana/HP Return',
-    163: 'Max Mana',
-    267: 'Mana Regen from Spells',
-    270: 'Max Mana Mod',
-    274: 'Max Mana',
-    336: 'Max Mana Increase',
-    404: 'Mana Drain',
-    412: 'Mana2',
-    469: 'Mana Absorb',
-  };
+  const MANA_SPAS = analysisSpaLabels('getClassManaRecoveryProfile');
 
   interface ManaSpell {
     name: string;
@@ -29812,28 +29658,7 @@ export async function getClassSpellFocusProfile(className: string): Promise<stri
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const FOCUS_SPAS: Record<number, string> = {
-    127: 'Spell Haste',
-    128: 'Spell Duration Increase',
-    129: 'Spell Duration Decrease',
-    140: 'Twincast Chance',
-    200: 'Spell Crit Chance',
-    203: 'Spell Crit Damage',
-    218: 'DoT Damage',
-    219: 'Heal Amount',
-    220: 'Heal Amount2',
-    221: 'Nuke Damage',
-    250: 'Increase Damage',
-    341: 'Crit DoT Damage',
-    342: 'Crit Heal',
-    373: 'Crit Spell Damage',
-    374: 'Critical Heal Chance',
-    376: 'Crit HoT Chance',
-    377: 'Crit HoT Amount',
-    384: 'Crit Spell2',
-    413: 'Spell Damage',
-    414: 'Increase Healing',
-  };
+  const FOCUS_SPAS = analysisSpaLabels('getClassSpellFocusProfile');
 
   interface FocusSpell {
     name: string;
@@ -30425,29 +30250,7 @@ export async function getClassMeleeCombatProfile(className: string): Promise<str
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const MELEE_SPAS: Record<number, string> = {
-    130: 'Strikethrough',
-    173: 'Primary Melee Double',
-    176: 'Parry Chance',
-    177: 'Dodge Chance',
-    178: 'Riposte Chance',
-    184: 'Accuracy',
-    185: 'Headshot',
-    187: 'Slay Undead',
-    189: 'Double Riposte',
-    192: 'Frontal Backstab Chance',
-    193: 'Chaotic Stab',
-    194: 'Shield Block Chance',
-    202: 'Melee Crit Chance',
-    210: 'Triple Backstab',
-    255: 'Triple Attack',
-    345: 'Dual Wield',
-    346: 'Double Attack',
-    380: 'Melee Flurry',
-    385: 'Flurry Chance',
-    423: 'Triple Attack Chance',
-    475: 'Double Attack Chance',
-  };
+  const MELEE_SPAS = analysisSpaLabels('getClassMeleeCombatProfile');
 
   interface MeleeSpell {
     name: string;
@@ -30567,10 +30370,7 @@ export async function getClassStatBuffProfile(className: string): Promise<string
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const STAT_SPAS: Record<number, string> = {
-    4: 'STR', 5: 'DEX', 6: 'AGI', 7: 'STA', 8: 'INT', 9: 'WIS', 10: 'CHA',
-    259: 'Stats Cap',
-  };
+  const STAT_SPAS = analysisSpaLabels('getClassStatBuffProfile');
 
   interface StatSpell {
     name: string;
@@ -30712,19 +30512,7 @@ export async function getClassLifetapProfile(className: string): Promise<string>
   const classIndex = classId - 1;
 
   // Lifetap/HP-related SPAs
-  const HP_SPAS: Record<number, string> = {
-    0: 'HP',
-    69: 'Max HP',
-    79: 'HP Limit',
-    98: 'Reduce Target HP %',
-    101: 'HP Change',
-    104: 'Max HP Change',
-    269: 'Max HP Mod',
-    273: 'Max HP',
-    335: 'Max HP Increase',
-    347: 'Lifetap from Weapon',
-    353: 'HP Change per Tick',
-  };
+  const HP_SPAS = analysisSpaLabels('getClassLifetapProfile');
 
   interface HPSpell {
     name: string;
@@ -30765,9 +30553,9 @@ export async function getClassLifetapProfile(className: string): Promise<string>
       if (HP_SPAS[spaId]) {
         hpTypes.push(HP_SPAS[spaId]);
         values[HP_SPAS[spaId]] = base;
-        if (spaId === 0 && base < 0) hasNegHP = true;
-        if (spaId === 0 && base > 0) hasPosHP = true;
-        if (spaId === 347) hasLifetapSPA = true;
+        if (spaHasSemantic(spaId, 'effect:hitPoints') && base < 0) hasNegHP = true;
+        if (spaHasSemantic(spaId, 'effect:hitPoints') && base > 0) hasPosHP = true;
+        if (spaHasSemantic(spaId, 'effect:lifetap')) hasLifetapSPA = true;
       }
     }
     if (hpTypes.length === 0) continue;
@@ -30881,16 +30669,7 @@ export async function getClassAggroManagementProfile(className: string): Promise
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const AGGRO_SPAS: Record<number, string> = {
-    92: 'Adjust Aggro',
-    114: 'Aggro',
-    125: 'AE Taunt',
-    138: 'Taunt',
-    158: 'Hate',
-    365: 'AE Hate',
-    366: 'Spell Hate',
-    485: 'Improved Taunt',
-  };
+  const AGGRO_SPAS = analysisSpaLabels('getClassAggroManagementProfile');
 
   interface AggroSpell {
     name: string;
@@ -31046,21 +30825,7 @@ export async function getClassEnduranceProfile(className: string): Promise<strin
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const END_SPAS: Record<number, string> = {
-    24: 'Stamina/Endurance',
-    107: 'Endurance',
-    108: 'Endurance Regen',
-    137: 'Endurance Regen',
-    165: 'Max Endurance',
-    252: 'Endurance Burn',
-    268: 'Endurance Regen from Spells',
-    271: 'Max Endurance Mod',
-    275: 'Max Endurance',
-    367: 'Worn Endurance Regen',
-    405: 'Endurance Drain',
-    454: 'Endurance Absorb',
-    470: 'Endurance Absorb',
-  };
+  const END_SPAS = analysisSpaLabels('getClassEnduranceProfile');
 
   interface EndSpell {
     name: string;
@@ -31216,24 +30981,7 @@ export async function getClassSkillModifierProfile(className: string): Promise<s
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const SKILL_SPAS: Record<number, string> = {
-    136: 'Skill Damage',
-    174: 'Skill Damage Mod',
-    175: 'Skill Damage Mod2',
-    188: 'Increase Skill Damage',
-    207: 'Archery Damage Mod',
-    208: 'Offhand Damage Mod',
-    216: 'Increase Archery',
-    297: 'Skill Attack',
-    298: 'Skill Accuracy Mod',
-    302: 'Archery Damage',
-    354: 'Skill Specialization',
-    359: 'Reduce Skill Timer',
-    361: 'Reduce Combat Skill Timer',
-    402: 'Skill Min Damage Mod',
-    434: 'Skill Base Damage Mod',
-    442: 'Skill Min Damage2',
-  };
+  const SKILL_SPAS = analysisSpaLabels('getClassSkillModifierProfile');
 
   interface SkillSpell {
     name: string;
@@ -31383,17 +31131,7 @@ export async function getClassSongModifierProfile(className: string): Promise<st
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const SONG_SPAS: Record<number, string> = {
-    150: 'Song DoT',
-    151: 'Song DoT2',
-    164: 'Bard AE DoT',
-    212: 'Add Singing Mod',
-    213: 'Song Mod Cap',
-    217: 'Increase Singing',
-    348: 'Instrument Mod',
-    358: 'Song Range',
-    360: 'Song AOE',
-  };
+  const SONG_SPAS = analysisSpaLabels('getClassSongModifierProfile');
 
   interface SongSpell {
     name: string;
@@ -31526,18 +31264,7 @@ export async function getClassACAttackProfile(className: string): Promise<string
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const AC_ATK_SPAS: Record<number, string> = {
-    1: 'AC',
-    2: 'ATK',
-    171: 'AC Soft Cap',
-    272: 'AC vs Type',
-    328: 'Melee Damage Amt',
-    351: 'Base Damage Adj',
-    408: 'Base Damage',
-    411: 'AC2',
-    424: 'Worn Attack Cap',
-    468: 'Worn Attack',
-  };
+  const AC_ATK_SPAS = analysisSpaLabels('getClassACAttackProfile');
 
   interface ACSpell {
     name: string;
@@ -31695,11 +31422,7 @@ export async function getClassHasteSlowProfile(className: string): Promise<strin
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const HASTE_SPAS: Record<number, string> = {
-    11: 'Melee Haste',
-    147: 'Slow',
-    167: 'Pet Haste',
-  };
+  const HASTE_SPAS = analysisSpaLabels('getClassHasteSlowProfile');
 
   interface HasteSpell {
     name: string;
@@ -31949,15 +31672,7 @@ export async function getClassDeathSaveProfile(className: string): Promise<strin
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const ESCAPE_SPAS: Record<number, string> = {
-    68: 'Feign Death',
-    195: 'Shroud of Stealth',
-    264: 'Max Negative HP',
-    265: 'DeathSave',
-    333: 'Fake Death',
-    389: 'Feign Death Chance',
-    439: 'Fade',
-  };
+  const ESCAPE_SPAS = analysisSpaLabels('getClassDeathSaveProfile');
 
   interface EscapeSpell {
     name: string;
@@ -32190,17 +31905,7 @@ export async function getClassResistBuffProfile(className: string): Promise<stri
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const RESIST_SPAS: Record<number, string> = {
-    42: 'Fire Resist (Mirrored)',
-    46: 'Fire Resist',
-    47: 'Cold Resist',
-    48: 'Poison Resist',
-    49: 'Disease Resist',
-    50: 'Magic Resist',
-    93: 'Resist Adj',
-    146: 'Corruption Resist',
-    349: 'Resist All',
-  };
+  const RESIST_SPAS = analysisSpaLabels('getClassResistBuffProfile');
 
   interface ResistBuffSpell {
     name: string;
@@ -32338,13 +32043,7 @@ export async function getClassHPRegenProfile(className: string): Promise<string>
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const REGEN_SPAS: Record<number, string> = {
-    34: 'HP Regen',
-    144: 'HP Regen Per Tick',
-    266: 'HP Regen from Spells',
-    356: 'Worn Regen',
-    399: 'Worn HP Regen Cap',
-  };
+  const REGEN_SPAS = analysisSpaLabels('getClassHPRegenProfile');
 
   interface RegenSpell {
     name: string;
@@ -32524,7 +32223,7 @@ export async function getClassSpellRangeProfile(className: string): Promise<stri
     if (effectField) {
       for (const slot of effectField.split('$')) {
         const parts = slot.split('|');
-        if (parts.length >= 3 && parseInt(parts[1]) === 113) {
+        if (parts.length >= 3 && spaHasSemantic(parseInt(parts[1]), 'effect:range')) {
           hasRangeBoost = true;
           rangeBoost = parseInt(parts[2]) || 0;
         }
@@ -32745,16 +32444,7 @@ export async function getClassMovementProfile(className: string): Promise<string
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const MOVEMENT_SPAS: Record<number, string> = {
-    3: 'Movement Speed',
-    14: 'Water Breathing',
-    31: 'Snare',
-    43: 'Transport',
-    57: 'Levitate',
-    82: 'Teleport Zone',
-    100: 'Teleport',
-    153: 'Shrink',
-  };
+  const MOVEMENT_SPAS = analysisSpaLabels('getClassMovementProfile');
 
   interface MovementSpell {
     name: string;
@@ -32908,13 +32598,7 @@ export async function getClassDamageShieldProfile(className: string): Promise<st
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const DS_SPAS: Record<number, string> = {
-    87: 'Damage Shield',
-    89: 'Reverse Damage Shield',
-    111: 'Reverse DS Debuff',
-    304: 'Spell Damage Shield',
-    317: 'Block DS',
-  };
+  const DS_SPAS = analysisSpaLabels('getClassDamageShieldProfile');
 
   interface DSSpell {
     name: string;
@@ -33061,16 +32745,7 @@ export async function getClassStunMezProfile(className: string): Promise<string>
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const STUN_MEZ_SPAS: Record<number, string> = {
-    21: 'Stun',
-    74: 'Mesmerize',
-    76: 'Calm',
-    110: 'Add Stun Resist',
-    131: 'Stun Resist',
-    190: 'AE Stun Resist',
-    191: 'Stun Resist 2',
-    201: 'Shield Bash Stun',
-  };
+  const STUN_MEZ_SPAS = analysisSpaLabels('getClassStunMezProfile');
 
   interface StunMezSpell {
     name: string;
@@ -33227,50 +32902,8 @@ export async function getClassSpellFocusLimitProfile(className: string): Promise
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const FOCUS_SPAS: Record<number, string> = {
-    127: 'Spell Haste',
-    128: 'Spell Duration Increase',
-    129: 'Spell Duration Decrease',
-    132: 'Mitigate Melee Damage',
-    133: 'Mitigate Spell Damage',
-    140: 'Twincast Chance',
-    170: 'Absorb Rune',
-    200: 'Spell Crit Chance',
-    202: 'Melee Crit Chance',
-    203: 'Spell Crit Damage',
-    218: 'DoT Damage',
-    219: 'Heal Amount',
-    221: 'Nuke Damage',
-    250: 'Increase Damage',
-    289: 'Improved Spell Effect',
-  };
-
-  const LIMIT_SPAS: Record<number, string> = {
-    226: 'Limit: Detrimental',
-    227: 'Limit: Beneficial',
-    228: 'Limit: Spell Type',
-    229: 'Limit: Min Mana',
-    230: 'Limit: Spell Class',
-    231: 'Limit: Spell Subclass',
-    232: 'Limit: Combat Skills',
-    233: 'Limit: Non-Combat Skills',
-    253: 'Limit: Spell Group',
-    286: 'Limit: Min Level',
-    287: 'Limit: Max Level',
-    288: 'Limit: Cast Time',
-    290: 'Limit: Spell',
-    291: 'Limit: Min Duration',
-    292: 'Limit: Effect',
-    293: 'Limit: Combat Skills',
-    294: 'Limit: Target',
-    295: 'Limit: Mana Min',
-    296: 'Limit: Mana Max',
-    309: 'Limit: Mana Max 2',
-    310: 'Limit: Mana Min 2',
-    311: 'Limit: Max Level 2',
-    312: 'Limit: Resist Min',
-    313: 'Limit: Resist Max',
-  };
+  const FOCUS_SPAS = analysisSpaLabels('getClassSpellFocusLimitProfileFocus');
+  const LIMIT_SPAS = analysisSpaLabels('getClassSpellFocusLimitProfileLimit');
 
   interface FocusSpell {
     name: string;
@@ -33401,12 +33034,7 @@ export async function getClassCharmFearProfile(className: string): Promise<strin
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const CF_SPAS: Record<number, string> = {
-    22: 'Charm',
-    23: 'Fear',
-    123: 'Group Fear Immunity',
-    172: 'Charm Immunity',
-  };
+  const CF_SPAS = analysisSpaLabels('getClassCharmFearProfile');
 
   interface CFSpell {
     name: string;
@@ -33557,18 +33185,7 @@ export async function getClassCritProfile(className: string): Promise<string> {
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const CRIT_SPAS: Record<number, string> = {
-    169: 'Crit HoT',
-    173: 'Primary Melee Double',
-    200: 'Spell Crit Chance',
-    202: 'Melee Crit Chance',
-    203: 'Spell Crit Damage',
-    209: 'Pet Melee Crit Damage',
-    255: 'Triple Attack',
-    276: 'Pet Flurry',
-    277: 'Pet Crit',
-    321: 'Frenzied Devastation',
-  };
+  const CRIT_SPAS = analysisSpaLabels('getClassCritProfile');
 
   interface CritSpell {
     name: string;
@@ -33670,21 +33287,7 @@ export async function getClassAvoidanceProfile(className: string): Promise<strin
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const AVOIDANCE_SPAS: Record<number, string> = {
-    130: 'Strikethrough',
-    176: 'Parry Chance',
-    177: 'Dodge Chance',
-    178: 'Riposte Chance',
-    184: 'Accuracy',
-    189: 'Double Riposte',
-    194: 'Shield Block Chance',
-    204: 'Dodge Chance 2',
-    211: 'Combat Stability',
-    222: 'All Avoidance',
-    279: 'Accuracy Mod',
-    307: 'Block Behind',
-    308: 'Double Melee Round',
-  };
+  const AVOIDANCE_SPAS = analysisSpaLabels('getClassAvoidanceProfile');
 
   interface AvoidSpell {
     name: string;
@@ -33786,20 +33389,7 @@ export async function getClassSpecialAttackProfile(className: string): Promise<s
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const SPECIAL_SPAS: Record<number, string> = {
-    124: 'Rampage',
-    185: 'Headshot',
-    187: 'Slay Undead',
-    192: 'Frontal Backstab Chance',
-    193: 'Chaotic Stab',
-    198: 'Backstab from Front',
-    210: 'Triple Backstab',
-    280: 'Headshot Damage',
-    281: 'Assassinate Damage',
-    282: 'Finishing Blow Damage',
-    303: 'Secondary Bash',
-    320: 'AE Melee',
-  };
+  const SPECIAL_SPAS = analysisSpaLabels('getClassSpecialAttackProfile');
 
   interface SpecialSpell {
     name: string;
@@ -33901,18 +33491,7 @@ export async function getClassVisibilityProfile(className: string): Promise<stri
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const VIS_SPAS: Record<number, string> = {
-    12: 'Invisibility',
-    13: 'See Invisible',
-    28: 'Ultravision',
-    29: 'Infravision',
-    51: 'Detect Undead',
-    52: 'Detect Summoned',
-    53: 'Detect Animals',
-    56: 'True North',
-    66: 'Divination',
-    73: 'Bind Sight',
-  };
+  const VIS_SPAS = analysisSpaLabels('getClassVisibilityProfile');
 
   interface VisSpell {
     name: string;
@@ -34026,12 +33605,7 @@ export async function getClassSilenceAmnesiaProfile(className: string): Promise<
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const SILENCE_SPAS: Record<number, string> = {
-    84: 'Restrict Spell School',
-    95: 'Amnesia',
-    112: 'Screech',
-    162: 'Silence',
-  };
+  const SILENCE_SPAS = analysisSpaLabels('getClassSilenceAmnesiaProfile');
 
   interface SilenceSpell {
     name: string;
@@ -34135,14 +33709,7 @@ export async function getClassProcProfile(className: string): Promise<string> {
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const PROC_SPAS: Record<number, string> = {
-    85: 'Spell Proc',
-    119: 'Melee Proc',
-    120: 'Range Proc',
-    139: 'Proc Rate Modifier',
-    256: 'Spell Proc 2',
-    258: 'Sympathetic Proc',
-  };
+  const PROC_SPAS = analysisSpaLabels('getClassProcProfile');
 
   interface ProcSpell {
     name: string;
@@ -34259,18 +33826,7 @@ export async function getClassMaxHPManaProfile(className: string): Promise<strin
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const MAXHP_SPAS: Record<number, string> = {
-    69: 'Max HP',
-    79: 'HP Limit',
-    104: 'Max HP Change',
-    106: 'Max Mana Change',
-    163: 'Max Mana',
-    269: 'Max HP Mod %',
-    270: 'Max Mana Mod %',
-    273: 'Max HP 2',
-    274: 'Max Mana 2',
-    275: 'Max Endurance',
-  };
+  const MAXHP_SPAS = analysisSpaLabels('getClassMaxHPManaProfile');
 
   interface MaxSpell {
     name: string;
@@ -35228,8 +34784,6 @@ export async function getClassSpellOverlap(className1: string, className2: strin
   if (classId1 === classId2) return 'Please provide two different class names.';
   const name1 = CLASS_IDS[classId1];
   const name2 = CLASS_IDS[classId2];
-  const idx1 = classId1 - 1;
-  const idx2 = classId2 - 1;
 
   const shared: { name: string; lvl1: number; lvl2: number }[] = [];
   let only1 = 0, only2 = 0;
@@ -35237,8 +34791,8 @@ export async function getClassSpellOverlap(className1: string, className2: strin
   const only2Examples: string[] = [];
 
   for (const spell of spells.values()) {
-    const lvl1 = getSpellClassLevel(spell.fields, CLASS_ID_LIST[idx1]) || 255;
-    const lvl2 = getSpellClassLevel(spell.fields, CLASS_ID_LIST[idx2]) || 255;
+    const lvl1 = getSpellClassLevel(spell.fields, classId1) || 255;
+    const lvl2 = getSpellClassLevel(spell.fields, classId2) || 255;
     const has1 = lvl1 > 0 && lvl1 < 255;
     const has2 = lvl2 > 0 && lvl2 < 255;
     if (!has1 && !has2) continue;
@@ -35894,11 +35448,7 @@ export async function getClassSpellScalingAnalysis(className: string): Promise<s
   const classIndex = classId - 1;
 
   // Track max base values for key SPAs by level bracket
-  const KEY_SPAS: Record<number, string> = {
-    0: 'HP Change', 79: 'HP Increase', 69: 'Max Mana Increase',
-    2: 'AC', 35: 'Disease Counter', 36: 'Poison Counter',
-    1: 'AC (Debuff)',
-  };
+  const KEY_SPAS = analysisSpaLabels('getClassSpellScalingAnalysis');
 
   const bracketOrder = TEN_LEVEL_BRACKET_LABELS;
   const scalingData: Record<string, Record<string, { max: number; maxName: string; avg: number; count: number; total: number }>> = {};
@@ -36001,7 +35551,7 @@ export async function getClassDamagePerMana(className: string): Promise<string> 
       if (parts.length < 3) continue;
       const spaId = parseInt(parts[1]);
       const base = parseInt(parts[2]) || 0;
-      if (spaId === 0 && base < 0) totalDamage += Math.abs(base);
+      if (spaHasSemantic(spaId, 'effect:hitPoints') && base < 0) totalDamage += Math.abs(base);
     }
     if (totalDamage === 0) continue;
 
@@ -36206,7 +35756,7 @@ export async function getClassHealPerMana(className: string): Promise<string> {
       if (parts.length < 3) continue;
       const spaId = parseInt(parts[1]);
       const base = parseInt(parts[2]) || 0;
-      if (spaId === 0 && base > 0) totalHeal += base;
+      if (spaHasSemantic(spaId, 'effect:hitPoints') && base > 0) totalHeal += base;
     }
     if (totalHeal === 0) continue;
 
@@ -36265,10 +35815,7 @@ export async function getClassIllusionProfile(className: string): Promise<string
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const ILLUSION_SPAS: Record<number, string> = {
-    58: 'Illusion',
-    85: 'Spell Proc (Illusion)',
-  };
+  const ILLUSION_SPAS = analysisSpaLabels('getClassIllusionProfile');
 
   const illusionSpells: { name: string; level: number; types: string[]; target: string }[] = [];
   let totalSpellsIL = 0;
@@ -36289,7 +35836,7 @@ export async function getClassIllusionProfile(className: string): Promise<string
       const parts = slot.split('|');
       if (parts.length < 3) continue;
       const spaId = parseInt(parts[1]);
-      if (spaId === 58) types.push('Illusion');
+      if (spaHasSemantic(spaId, 'effect:illusion')) types.push('Illusion');
     }
 
     if (types.length === 0) continue;
@@ -36328,11 +35875,7 @@ export async function getClassSummonProfile(className: string): Promise<string> 
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const SUMMON_SPAS: Record<number, string> = {
-    32: 'Summon Item', 33: 'Summon Pet', 38: 'Call of Hero',
-    106: 'Summon Corpse', 108: 'Summon to Bind', 109: 'Summon Companion',
-    150: 'Summon Target', 151: 'Summon Familiar', 152: 'Summon Horse',
-  };
+  const SUMMON_SPAS = analysisSpaLabels('getClassSummonProfile');
 
   const summonSpells: { name: string; level: number; types: string[]; target: string }[] = [];
   const typeCounts: Record<string, number> = {};
@@ -36463,9 +36006,7 @@ export async function getClassRootSnareProfile(className: string): Promise<strin
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const ROOT_SNARE_SPAS: Record<number, string> = {
-    30: 'Root', 31: 'Snare', 99: 'Root (SPA 99)',
-  };
+  const ROOT_SNARE_SPAS = analysisSpaLabels('getClassRootSnareProfile');
 
   const rootSnareSpells: { name: string; level: number; types: string[]; values: Record<string, number>; target: string; duration: number }[] = [];
   let totalSpellsRS = 0;
@@ -36547,10 +36088,7 @@ export async function getClassDispelProfile(className: string): Promise<string> 
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const DISPEL_SPAS: Record<number, string> = {
-    27: 'Cancel Magic', 36: 'Dispel Magic', 116: 'Cure Curse',
-    35: 'Cure Disease', 40: 'Cure Poison', 41: 'Cure Blind',
-  };
+  const DISPEL_SPAS = analysisSpaLabels('getClassDispelProfile');
 
   const dispelSpells: { name: string; level: number; types: string[]; target: string }[] = [];
   const typeCountsD: Record<string, number> = {};
@@ -36950,10 +36488,7 @@ export async function getClassResistProfile(className: string): Promise<string> 
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  const RESIST_SPAS: Record<number, string> = {
-    46: 'Fire Resist', 47: 'Cold Resist', 48: 'Poison Resist',
-    49: 'Disease Resist', 50: 'Magic Resist',
-  };
+  const RESIST_SPAS = analysisSpaLabels('getClassResistProfile');
 
   const buffs: { name: string; level: number; type: string; value: number }[] = [];
   const debuffs: { name: string; level: number; type: string; value: number }[] = [];
@@ -37048,7 +36583,7 @@ export async function getClassManaDrainProfile(className: string): Promise<strin
   const classFullName = CLASS_IDS[classId];
   const classIndex = classId - 1;
 
-  // SPA 15 = Mana (negative base in detrimental = mana drain)
+  // The selected profile identifies the mana effect semantic.
   const drainSpells: { name: string; level: number; value: number; target: string; resist: string }[] = [];
   const regenSpells: { name: string; level: number; value: number; target: string }[] = [];
   let totalSpellsMD = 0;
@@ -37068,7 +36603,7 @@ export async function getClassManaDrainProfile(className: string): Promise<strin
       const parts = slot.split('|');
       if (parts.length < 3) continue;
       const spaId = parseInt(parts[1]);
-      if (spaId !== 15) continue;
+      if (!spaHasSemantic(spaId, 'effect:mana')) continue;
       const base = parseInt(parts[2]) || 0;
       if (base === 0) continue;
       const targetId = parseInt(spell.fields[SF.TARGET_TYPE]) || 0;
@@ -37089,7 +36624,7 @@ export async function getClassManaDrainProfile(className: string): Promise<strin
   regenSpells.sort((a, b) => b.value - a.value || a.level - b.level);
 
   const lines = [`# ${classFullName} Mana Drain & Mana Regen Profile`, ''];
-  lines.push('*Analyzes mana drain (offensive) and mana regeneration (beneficial) via SPA 15.*', '');
+  lines.push('*Analyzes mana drain (offensive) and mana regeneration (beneficial) using the profile-defined mana effect.*', '');
   lines.push(`**Total spells:** ${totalSpellsMD}`);
   lines.push(`**Mana drain spells:** ${drainSpells.length} | **Mana regen spells:** ${regenSpells.length}`, '');
 
@@ -37692,7 +37227,7 @@ export async function getClassSpellPowerCurve(className: string): Promise<string
       const parts = slot.split('|');
       if (parts.length < 3) continue;
       const spaId = parseInt(parts[1]);
-      if (spaId !== 0) continue;
+      if (!spaHasSemantic(spaId, 'effect:hitPoints')) continue;
       const base = parseInt(parts[2]) || 0;
       const beneficial = parseInt(spell.fields[SF.BENEFICIAL]) || 0;
       if (base < 0 && beneficial !== 1) {
@@ -37892,7 +37427,7 @@ export async function getClassSpellGlobalRanking(className: string): Promise<str
           if (parts.length >= 3) {
             const spaId = parseInt(parts[1]);
             if (spaId > 0) m.uniqueSPAs.add(spaId);
-            if (spaId === 0) {
+            if (spaHasSemantic(spaId, 'effect:hitPoints')) {
               const base = parseInt(parts[2]) || 0;
               if (base < 0 && Math.abs(base) > m.maxDmg) m.maxDmg = Math.abs(base);
               if (base > 0 && beneficial === 1 && base > m.maxHeal) m.maxHeal = base;
@@ -39176,7 +38711,7 @@ export async function getClassNukeEfficiency(className: string): Promise<string>
         const slots = fields[i].split('$');
         for (const slot of slots) {
           const parts = slot.split('|');
-          if (parts.length >= 3 && parseInt(parts[1]) === 0) {
+          if (parts.length >= 3 && spaHasSemantic(parseInt(parts[1]), 'effect:hitPoints')) {
             const base = parseInt(parts[2]) || 0;
             if (base < 0) damage += Math.abs(base);
           }
@@ -39254,7 +38789,7 @@ export async function getClassHealEfficiency(className: string): Promise<string>
         const slots = fields[i].split('$');
         for (const slot of slots) {
           const parts = slot.split('|');
-          if (parts.length >= 3 && parseInt(parts[1]) === 0) {
+          if (parts.length >= 3 && spaHasSemantic(parseInt(parts[1]), 'effect:hitPoints')) {
             const base = parseInt(parts[2]) || 0;
             if (base > 0) heal += base;
           }
@@ -39334,7 +38869,7 @@ export async function getClassDoTEfficiency(className: string): Promise<string> 
         const slots = fields[i].split('$');
         for (const slot of slots) {
           const parts = slot.split('|');
-          if (parts.length >= 3 && parseInt(parts[1]) === 0) {
+          if (parts.length >= 3 && spaHasSemantic(parseInt(parts[1]), 'effect:hitPoints')) {
             const base = parseInt(parts[2]) || 0;
             if (base < 0) dmgPerTick += Math.abs(base);
           }
@@ -39407,7 +38942,7 @@ export async function getClassBurstDamageWindow(className: string): Promise<stri
         const slots = fields[i].split('$');
         for (const slot of slots) {
           const parts = slot.split('|');
-          if (parts.length >= 3 && parseInt(parts[1]) === 0) {
+          if (parts.length >= 3 && spaHasSemantic(parseInt(parts[1]), 'effect:hitPoints')) {
             const base = parseInt(parts[2]) || 0;
             if (base < 0) damage += Math.abs(base);
           }
@@ -39482,7 +39017,7 @@ export async function getClassSustainedDPSProfile(className: string): Promise<st
         const slots = fields[i].split('$');
         for (const slot of slots) {
           const parts = slot.split('|');
-          if (parts.length >= 3 && parseInt(parts[1]) === 0) {
+          if (parts.length >= 3 && spaHasSemantic(parseInt(parts[1]), 'effect:hitPoints')) {
             const base = parseInt(parts[2]) || 0;
             if (base < 0) damage += Math.abs(base);
           }
@@ -39711,7 +39246,7 @@ export async function getClassObsoleteSpellAnalysis(className: string): Promise<
         const slots = fields[i].split('$');
         for (const slot of slots) {
           const parts = slot.split('|');
-          if (parts.length >= 3 && parseInt(parts[1]) === 0) {
+          if (parts.length >= 3 && spaHasSemantic(parseInt(parts[1]), 'effect:hitPoints')) {
             const base = parseInt(parts[2]) || 0;
             if (base < 0) damage += Math.abs(base);
             if (base > 0) heal += base;

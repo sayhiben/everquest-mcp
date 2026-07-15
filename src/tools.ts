@@ -5245,8 +5245,12 @@ export const tools = [
 ];
 
 const firstLocalTool = tools.findIndex(tool => tool.name === 'get_spell_data');
+const EXTERNAL_SOURCE_TOOL_NAMES = new Set([
+  'get_official_history_of_norrath', 'search_fvproject_lore', 'get_fvproject_lore',
+  'search_eqarchives', 'get_eqarchive_document',
+]);
 const LOCAL_TOOL_NAMES = new Set(
-  tools.slice(firstLocalTool).map(tool => tool.name).filter(name => name !== 'list_sources')
+  tools.slice(firstLocalTool).map(tool => tool.name).filter(name => name !== 'list_sources' && !EXTERNAL_SOURCE_TOOL_NAMES.has(name))
 );
 const COMBINED_LOCAL_TOOL_NAMES = new Set(['search_all', 'search_spells', 'search_zones', 'get_spell', 'get_zone']);
 

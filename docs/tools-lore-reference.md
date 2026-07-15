@@ -14,7 +14,7 @@
 | `search_help_topics` / `get_help_topic` | 75 official in-game help topics |
 | `get_local_data_status` | Show loaded data files |
 | `get_level_content_guide` | Content guide for a specific level |
-| `get_content_progression_pathway` | Level 1-125 progression pathway |
+| `get_content_progression_pathway` | Progression pathway through the selected profile's level cap |
 | `get_game_data_summary_dashboard` | Summary of all 19 data systems |
 | `search_all_local_data` | Unified search across all local data |
 | `get_db_string_type_overview` | Meta overview of 68 string data types |
